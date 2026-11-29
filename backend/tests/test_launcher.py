@@ -18,13 +18,25 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def launch(data_parent: Path, release: Path = ROOT, **settings: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["pwsh", "-NoProfile", "-File", str(release / "launch.ps1"), "--no-browser"],
-        cwd=release, env={
-            **{key: value for key, value in os.environ.items() if not key.startswith("LAF_")},
-            "LOCALAPPDATA": str(data_parent), "LAF_PYTHON": sys.executable, **settings,
-        }, input="", capture_output=True, text=True, timeout=20,
-    )
+    env = {
+        **{key: value for key, value in os.environ.items() if not key.startswith("LAF_")},
+        "LOCALAPPDATA": str(data_parent), "LAF_PYTHON": sys.executable, **settings,
+    }
+    for name in ("pwsh", "powershell"):
+        shell = shutil.which(name)
+        if shell is None:
+            continue
+        try:
+            return subprocess.run(
+                [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-File", str(release / "launch.ps1"), "--no-browser"],
+                cwd=release, env=env, input="", capture_output=True, text=True, timeout=20,
+            )
+        except OSError as error:
+            # The WindowsApps alias can resolve on PATH without being runnable.
+            if not isinstance(error, FileNotFoundError) and getattr(error, "winerror", None) != 1920:
+                raise
+    pytest.fail("Launcher tests require a runnable pwsh or powershell executable on PATH.")
 
 
 def test_launcher_reports_missing_python(tmp_path: Path) -> None:

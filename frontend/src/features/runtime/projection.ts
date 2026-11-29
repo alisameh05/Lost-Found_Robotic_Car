@@ -203,7 +203,11 @@ export function openRuntimeProjection(transport: ApplicationTransport, recordsMo
       const ordered = workspace !== undefined;
       const received = status.kind === "ok" && validSnapshot(status.data, request.context.backend_boot_id)
         ? withoutRemovedOwners(status.data, view.removedOwners) : undefined;
-      const next = received && view.snapshot && view.snapshot.event_seq > received.event_seq ? view.snapshot : received;
+      // A live workspace's ordered event stream remains authoritative during a transient HTTP read failure.
+      const useEventSnapshot = ordered && view.workspace?.eventsLive && (status.kind === "unavailable" ||
+        (status.kind === "api-error" && status.error.code === "NOT_READY" && status.error.retryable));
+      const next = useEventSnapshot || (received && view.snapshot && view.snapshot.event_seq > received.event_seq)
+        ? view.snapshot : received;
       if (next && !ordered) {
         observeActiveSearch(next);
         searchActions.synchronize(next, request.context);
