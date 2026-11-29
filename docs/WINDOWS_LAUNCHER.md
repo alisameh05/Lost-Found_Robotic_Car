@@ -39,6 +39,21 @@ Press Enter in the launcher window to shut down. Wait for both services to exit 
 | `LAF_YOLOE_ASSETS`, `LAF_GESTURE_ASSETS` | `.local-runtime/assets`. Point each at the directory containing its installed model. |
 | `LAF_BACKEND_MODE` | `device`. For an explicitly labeled replay, set it to `fixture` with the documented `LAF_SIMULATION_PROFILE`. See the [Phase 06 fixture guide](../backend/PHASE_06.md) and [Device configuration](../backend/PHASE_07_DEVICE_STARTUP.md). |
 
+## Run a search without robot hardware
+
+Open a separate PowerShell window at the repository root. These settings start the normal launcher with the deterministic backend replay and a separate records folder.
+
+```powershell
+$env:LAF_BACKEND_MODE = 'fixture'
+$env:LAF_SIMULATION_PROFILE = 'fixture-review-v1'
+$env:LAF_DATA_ROOT = Join-Path $env:LOCALAPPDATA 'LostAndFound-SoftwareReplay'
+./launch.ps1
+```
+
+If another copy is running, use free `LAF_FRONTEND_PORT` and `LAF_BACKEND_PORT` values or shut it down first. The browser shows **Backend simulation** and uses the local FastAPI service, SQLite, and managed media. The backend supplies both input modes, video, logical commands, proximity, and a scripted candidate. Register an object, open **Search Setup**, select either mode, and acquire control. Start the search and wait for match review. Confirm or stop the search and reopen the saved evidence after restarting with the same replay folder.
+
+Close the replay PowerShell window after shutdown. Launch from your regular PowerShell window for the default Device configuration and its records.
+
 ## Troubleshoot startup
 
 | Launcher or browser state | Operator action |

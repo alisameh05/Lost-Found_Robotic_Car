@@ -9,7 +9,7 @@ import { ModelessPanel, Panel } from "@/components/layout/panel";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Notice, StatusBadge } from "@/components/ui/feedback";
 import { ModeInstructions } from "@/features/control-guide";
-import { devicePaths } from "@/features/devices";
+import { observedDevicePath } from "@/features/devices";
 import { objectHref, RecordAbsent, RecordReadFailure, RecordTime, ReferenceImage, sessionHref } from "@/features/objects";
 import { recordAbsence, searchActionKey, unresolved, useRefreshRuntime, useRuntime, useRuntimeRead, useRuntimeView } from "@/features/runtime";
 import type { Snapshot } from "@/generated/api-v1";
@@ -209,7 +209,7 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
     !connected && "Reconnect to search events.",
     !workspace?.usable && "Return to a visible, focused workspace with a usable robot camera display.",
     !workspace?.previewLive && "Wait for a live robot camera view.",
-    requiredUnavailable.length > 0 && `Required paths unavailable: ${requiredUnavailable.map(({ component }) => devicePaths[component].label).join(", ")}.`,
+    requiredUnavailable.length > 0 && `Required paths unavailable: ${requiredUnavailable.map(({ component }) => observedDevicePath(component).label).join(", ")}.`,
     failures.some(({ restored }) => !restored) && "Restore the failed paths.",
     failures.some(({ acknowledged }) => !acknowledged) && "Acknowledge each outstanding failure.",
     saving && "Wait for the pending save.",
@@ -320,7 +320,7 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
           <h2>Connections</h2>
           <dl className={styles.connections}>
             {(["Command", "RobotVideo", "DisplayedRobotVideo", "Workspace", gestures ? "Webcam" : "Controller", "AI", "Storage"] as const).map((key) =>
-              <div key={key}><dt>{devicePaths[key].label}</dt><dd>{readiness.components.find(({ component }) => component === key)?.status ?? "Unknown"}</dd></div>)}
+              <div key={key}><dt>{observedDevicePath(key).label}</dt><dd>{readiness.components.find(({ component }) => component === key)?.status ?? "Unknown"}</dd></div>)}
           </dl>
           <ProximityAdvisory proximity={snapshot.proximity} />
         </section>

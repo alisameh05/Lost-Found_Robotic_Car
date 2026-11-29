@@ -12,7 +12,7 @@ export function AppShell({ fixtureEnabled, modeLabel, activeSearch, priorityActi
         <p className="workspace-label">Local operator workspace</p>
         <Sidebar />
         {activeSearch}
-        <p className="mode-label">
+        <p className="mode-label" role="status" aria-label="Local application connection">
           {modeLabel ?? (fixtureEnabled ? "Fixture mode · Sample data · No robot connected" : "Backend unavailable · No robot connected")}
         </p>
       </aside>
