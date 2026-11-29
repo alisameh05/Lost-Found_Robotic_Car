@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, linkSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -2146,8 +2146,21 @@ async function openPhase06(page: Page, assets: string, mode: "gestures" | "contr
   });
   const matches: Match[] = [];
   const frames = new Map<string, FrameMetadata>();
+  const wsLog: unknown[] = [];
+  const wsAt = () => Date.now();
   page.on("websocket", (socket) => {
     if (socket.url().endsWith("/events")) {
+      socket.on("framesent", ({ payload }) => {
+        if (typeof payload !== "string") return;
+        const msg = JSON.parse(payload) as Record<string, unknown>;
+        if (msg.type === "workspace_heartbeat") {
+          wsLog.push({
+            kind: "ws_hb_sent", at_ms: wsAt(), seq: msg.heartbeat_seq, gen: msg.control_generation,
+            session: msg.session_id, frame: (msg.displayed_robot_frame as { frame_id?: string } | null)?.frame_id ?? null,
+            visible: msg.workspace_visible, focused: msg.workspace_focused, operational: msg.workspace_operational,
+          });
+        }
+      });
       socket.on("framereceived", ({ payload }) => {
         if (typeof payload !== "string") return;
         const event = JSON.parse(payload) as EventEnvelope;
@@ -2156,11 +2169,40 @@ async function openPhase06(page: Page, assets: string, mode: "gestures" | "contr
             || event.type === "readiness_changed" || event.type === "recovery_changed") {
           phase06Transitions.push(event);
         }
+        if (event.type === "snapshot") {
+          wsLog.push({
+            kind: "ws_snapshot", at_ms: wsAt(), event_seq: event.event_seq,
+            gen: event.payload.runtime.control_generation, perm: event.payload.runtime.motion_permission,
+            state: event.payload.runtime.effective_session_state,
+            failures: event.payload.failures.map((f) => f.cause),
+            disp: event.payload.readiness.components.find((c) => c.component === "DisplayedRobotVideo")?.status,
+            ws: event.payload.readiness.components.find((c) => c.component === "Workspace")?.status,
+          });
+        } else if (event.type === "readiness_changed" || event.type === "recovery_changed" || event.type === "session_changed") {
+          wsLog.push({
+            kind: `ws_${event.type}`, at_ms: wsAt(), event_seq: event.event_seq,
+            payload: event.type === "readiness_changed"
+              ? { disp: event.payload.readiness.components.find((c) => c.component === "DisplayedRobotVideo")?.status,
+                  ws: event.payload.readiness.components.find((c) => c.component === "Workspace")?.status }
+              : event.type === "recovery_changed"
+                ? { perm: event.payload.runtime.motion_permission, gen: event.payload.runtime.control_generation,
+                    failures: event.payload.failures.map((f) => f.cause) }
+                : { state: event.payload.session.state, perm: event.payload.runtime.motion_permission,
+                    gen: event.payload.runtime.control_generation },
+          });
+        }
       });
     } else if (socket.url().endsWith("/video/robot")) {
       socket.on("framereceived", ({ payload }) => {
         const frame = robotEnvelope(payload);
-        if (frame) frames.set(frame.metadata.frame_id, frame.metadata);
+        if (frame) {
+          frames.set(frame.metadata.frame_id, frame.metadata);
+          wsLog.push({
+            kind: "ws_robot_frame", at_ms: wsAt(), frame_id: frame.metadata.frame_id,
+            capture_seq: frame.metadata.capture_seq, received_at_ms: frame.metadata.received_at_ms,
+            age_ms: frame.metadata.capture_age_bound_ms,
+          });
+        }
       });
     }
   });
@@ -2186,7 +2228,19 @@ async function openPhase06(page: Page, assets: string, mode: "gestures" | "contr
   await expect(start).toBeEnabled({ timeout: 20_000 });
   await start.click();
   await expect(page).toHaveURL(/\/sessions\/[^/]+\/live$/);
-  return { replay, matches, frames, positive, session: new URL(page.url()).pathname.replace(/\/live$/, "") };
+  const flushHeartbeatTrace = async (info: TestInfo, label: string) => {
+    const wsPath = join(parent, "ws-trace.jsonl");
+    writeFileSync(wsPath, wsLog.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    await info.attach(`${label}-ws-trace`, { path: wsPath, contentType: "application/x-ndjson" });
+    const outRoot = process.env.LAF_TRACE_OUT;
+    if (outRoot) {
+      const targetDir = join(outRoot, `${label}-${Date.now()}`);
+      mkdirSync(targetDir, { recursive: true });
+      copyFileSync(wsPath, join(targetDir, "ws-trace.jsonl"));
+      if (existsSync(join(parent, "trace.jsonl"))) copyFileSync(join(parent, "trace.jsonl"), join(targetDir, "trace.jsonl"));
+    }
+  };
+  return { replay, matches, frames, positive, session: new URL(page.url()).pathname.replace(/\/live$/, ""), flushHeartbeatTrace };
 }
 
 async function recordPhase06Workload(page: Page, info: TestInfo, duration: number) {
@@ -2219,7 +2273,7 @@ for (const mode of ["gestures", "controller"] as const) {
     if (!assetPath) return;
     test.setTimeout(230_000);
     const assets = resolve(assetPath);
-    const { replay, matches, frames, positive, session } = await openPhase06(page, assets, mode);
+    const { replay, matches, frames, positive, session, flushHeartbeatTrace } = await openPhase06(page, assets, mode);
     const button = (name: string) => page.getByRole("button", { name, exact: true });
     const permission = (value: string) => page.getByText(`Motion permission · ${value}`, { exact: true });
     const searching = page.getByText("Committed session · Searching", { exact: true });
@@ -2509,6 +2563,7 @@ for (const mode of ["gestures", "controller"] as const) {
         disposition: gestures ? "Confirmed" : "Rejected",
       }));
     } finally {
+      await flushHeartbeatTrace(info, `phase06-${mode}`);
       await info.attach(`phase06-${mode}-trace`, { path: join(parent, "trace.jsonl"), contentType: "application/x-ndjson" });
       if (backendLog) await info.attach("backend-stderr", { body: backendLog, contentType: "text/plain" });
     }
@@ -2521,46 +2576,54 @@ test("Phase 06 measures the native MediaPipe and CUDA workload with recorded vid
   if (!assets) return;
   test.setTimeout(150_000);
   page.setDefaultTimeout(15_000);
-  const { replay, matches } = await openPhase06(page, resolve(assets), "native-landmarker");
+  const { replay, matches, flushHeartbeatTrace } = await openPhase06(page, resolve(assets), "native-landmarker");
   const button = (name: string) => page.getByRole("button", { name, exact: true });
   const searching = page.getByText("Committed session · Searching", { exact: true });
-  await expect(page.getByRole("img", { name: "Mirrored webcam preview and recognition" })).toBeVisible();
-  await expect(searching).toBeVisible();
-  const samples = await recordPhase06Workload(page, info, 10_000);
-  expect(samples.filter(({ kind }) => kind === "gesture").length).toBeGreaterThan(30);
-  expect(samples.filter(({ kind }) => kind === "revocation")).toEqual([]);
-  expect(matches).toEqual([]);
+  try {
+    await expect(page.getByRole("img", { name: "Mirrored webcam preview and recognition" })).toBeVisible();
+    await expect(searching).toBeVisible();
+    const samples = await recordPhase06Workload(page, info, 10_000);
+    expect(samples.filter(({ kind }) => kind === "gesture").length).toBeGreaterThan(30);
+    expect(samples.filter(({ kind }) => kind === "revocation")).toEqual([]);
+    expect(matches).toEqual([]);
 
-  const beforeLoss = phase06Trace().length;
-  replay({ mask: null });
-  await expect(page.getByText("Committed session · Paused", { exact: true })).toBeVisible();
-  await expect(page.getByText("Motion permission · Disarmed", { exact: true })).toBeVisible();
-  await expect.poll(() => phase06Trace().slice(beforeLoss).some(({ kind, cause }) =>
-    kind === "revocation" && cause === "InputUnavailable"))
-    .toBe(true);
-  replay({ mask: 0 });
-  await expect(page.getByText("Restored · Awaiting acknowledgment")).toBeVisible();
-  await expect(button("Resume")).toBeDisabled();
-  if (await button("Acquire control").isVisible()) await button("Acquire control").click();
-  await expect(button("Acknowledge")).toBeEnabled();
-  await button("Acknowledge").click();
-  await expect(button("Resume")).toBeEnabled();
-  await button("Resume").click();
-  await expect(searching).toBeVisible();
+    const beforeLoss = phase06Trace().length;
+    replay({ mask: null });
+    await expect(page.getByText("Committed session · Paused", { exact: true })).toBeVisible();
+    await expect(page.getByText("Motion permission · Disarmed", { exact: true })).toBeVisible();
+    await expect.poll(() => phase06Trace().slice(beforeLoss).some(({ kind, cause }) =>
+      kind === "revocation" && cause === "InputUnavailable"))
+      .toBe(true);
+    replay({ mask: 0 });
+    await expect(page.getByText("Restored · Awaiting acknowledgment")).toBeVisible();
+    await expect(button("Resume")).toBeDisabled();
+    if (await button("Acquire control").isVisible()) await button("Acquire control").click();
+    await expect(button("Acknowledge")).toBeEnabled();
+    await button("Acknowledge").click();
+    await expect(button("Resume")).toBeEnabled();
+    await button("Resume").click();
+    await expect(searching).toBeVisible();
 
-  replay({ scene: "positive" });
-  const review = page.getByRole("region", { name: "Review potential match" });
-  await expect(review.getByRole("img", { name: "Captured evidence", exact: true })).toBeVisible();
-  expect(matches).toHaveLength(1);
-  await review.getByRole("button", { name: "Stop Search", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "Search ended without confirmation" })).toBeVisible();
-  await stopBackend();
-  const trace = phase06Trace();
-  const workers = trace.filter(({ kind }) => kind === "ready");
-  expect(workers).toHaveLength(1);
-  expect(trace.filter(({ kind }) => kind === "worker_exit")).toEqual([
-    expect.objectContaining({ pid: workers[0].pid, exitcode: 0 }),
-  ]);
+    replay({ scene: "positive" });
+    const review = page.getByRole("region", { name: "Review potential match" });
+    await expect(review.getByRole("img", { name: "Captured evidence", exact: true })).toBeVisible();
+    expect(matches).toHaveLength(1);
+    await review.getByRole("button", { name: "Stop Search", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Search ended without confirmation" })).toBeVisible();
+    await stopBackend();
+    const trace = phase06Trace();
+    const workers = trace.filter(({ kind }) => kind === "ready");
+    expect(workers).toHaveLength(1);
+    expect(trace.filter(({ kind }) => kind === "worker_exit")).toEqual([
+      expect.objectContaining({ pid: workers[0].pid, exitcode: 0 }),
+    ]);
+  } finally {
+    await flushHeartbeatTrace(info, "phase06-native-landmarker");
+    if (existsSync(join(parent, "trace.jsonl"))) {
+      await info.attach("phase06-native-trace", { path: join(parent, "trace.jsonl"), contentType: "application/x-ndjson" });
+    }
+    if (backendLog) await info.attach("backend-stderr", { body: backendLog, contentType: "text/plain" });
+  }
 });
 
 for (const action of ["start", "resume"] as const) {
