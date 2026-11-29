@@ -5,9 +5,9 @@ import Link from "next/link";
 import { PageHeader } from "@/components/layout/page-header";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Notice, StatusBadge } from "@/components/ui/feedback";
-import { devicePaths, deviceReadinessView, modeLabels, ReadinessNotice } from "@/features/devices";
+import { observedDevicePath, deviceReadinessView, modeLabels, ReadinessNotice } from "@/features/devices";
 import { objectHref, ObjectStatus, RecordTime, RegisterLink, sessionHref, SessionSummary } from "@/features/objects";
-import { DashboardFixtureControls, useRefreshRuntime, useRuntimeView, type RuntimeView } from "@/features/runtime";
+import { DashboardFixtureControls, recordsConnection, useRefreshRuntime, useRuntimeView, type RuntimeView } from "@/features/runtime";
 import type { ComponentName } from "@/generated/api-v1";
 import { useRecentRecords } from "./recent-records";
 import styles from "./dashboard.module.css";
@@ -57,6 +57,7 @@ function SearchStatus({ view, readiness: { snapshot, active, mode }, retry }: {
       </div>
     </> : view.loading ? <LoadingState label="Loading search status" />
       : snapshot && view.recordsMode && !view.profile ? <Notice title="Search unavailable">
+        <p>Local records are connected. Search stays disarmed until a compatible profile is available.</p>
         <Link href="/devices">Check device and qualification status</Link>
       </Notice>
       : snapshot ? <p role="status">No active search</p>
@@ -77,6 +78,8 @@ function DeviceReadiness({ view, readiness, refresh }: {
 }) {
   const { snapshot, active, activeModeUnavailable, mode, summary } = readiness;
   const observations = readiness.readiness?.components;
+  const connection = view.recordsMode ? recordsConnection(view) : undefined;
+  const profile = view.recordsMode ? view.profile : undefined;
   const unavailable = activeModeUnavailable
     ? observations?.filter(({ status }) => status === "Unavailable").map(({ component }) => component) ?? []
     : summary.unavailable;
@@ -84,16 +87,20 @@ function DeviceReadiness({ view, readiness, refresh }: {
 
   return <section className={styles.devices} aria-labelledby="dashboard-readiness">
     <h2 id="dashboard-readiness">Device readiness</h2>
+    {connection?.kind === "simulation" && <p className={styles.muted}>Local backend connected in simulation mode.</p>}
     {observations && <p className={styles.muted}>{activeModeUnavailable ? "Active control mode unavailable"
       : `${modeLabels[mode]} · ${active ? "Active search mode" : "Readiness preview"}`}</p>}
     <div role="status">
-      <ReadinessNotice loading={view.loading} disconnected={view.disconnected} health={view.health}
-        snapshotFailed={!!view.failedRead} summary={summary} mode={mode} compact />
+      {connection?.kind === "unreachable" ? <Notice title="Cannot reach the local backend" tone="danger">
+        Start the local app with the Windows launcher, then retry readiness.
+      </Notice> : <ReadinessNotice loading={connection ? connection.kind === "connecting" && !view.health : view.loading}
+        disconnected={view.disconnected} health={view.health} snapshotFailed={!!view.failedRead}
+        summary={summary} mode={mode} profile={profile} compact />}
     </div>
     {observations && <ul className={styles.deviceList} aria-label="Device observations">
       {[...featuredPaths, ...extraUnavailable].map((component) => {
         const observation = observations.find((item) => item.component === component);
-        const { label, icon: Icon } = devicePaths[component];
+        const { label, icon: Icon } = observedDevicePath(component, profile);
         const inactive = summary.inactive?.component === component;
         const status = inactive ? "Inactive" : observation?.status ?? "Unknown";
         const name = <><Icon size={17} aria-hidden="true" />{label}</>;
@@ -103,7 +110,7 @@ function DeviceReadiness({ view, readiness, refresh }: {
         </li>;
       })}
       <li>
-        <span>Proximity sensor</span>
+        <span>{connection?.kind === "simulation" ? "Simulated proximity" : "Proximity sensor"}</span>
         <span data-observation={snapshot?.proximity.state}>{snapshot?.proximity.state ?? "Unavailable"} · Advisory</span>
       </li>
     </ul>}

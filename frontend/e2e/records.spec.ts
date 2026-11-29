@@ -211,7 +211,7 @@ for (const mode of ["Gestures", "PS4 controller"] as const) {
     const recovery = page.getByRole("region", { name: "Recovery" });
     const cause = (label: string) => recovery.getByRole("listitem").filter({ has: page.locator("strong").filter({ hasText: label }) });
     const availability = (available: boolean) => gestures ? { gestureAvailable: available } : { padAvailable: available };
-    const requiredInput = gestures ? "Laptop webcam" : "PS4 DualShock 4";
+    const requiredInput = gestures ? "Simulated gesture input" : "Simulated controller input";
     const directions = ["forward", "backward", "left", "right"] as const;
     let liveHeartbeats = 0;
     page.on("websocket", (socket) => {
@@ -278,7 +278,7 @@ for (const mode of ["Gestures", "PS4 controller"] as const) {
       await expect(page.getByRole("radio", { name: mode })).toBeChecked();
       await button("Acquire control").click();
       await expect(button("Start Search")).toBeDisabled();
-      await expect(page.getByText(/restore the simulated (webcam|controller) input/i)).toBeVisible();
+      await expect(page.getByText(`${requiredInput} must report Ready. Open Devices for troubleshooting.`, { exact: true })).toBeVisible();
       send(availability(true));
       await button("Start Search").click();
       await expect(page).toHaveURL(/\/sessions\/[^/]+\/live$/);
@@ -587,7 +587,7 @@ test("keeps the explicit Phase 06 fixture labeled with simulated robot paths", a
   await page.goto("/devices");
   await expect(page.getByText("Fixture mode · Backend simulation", { exact: true })).toBeVisible();
   await expect(page.getByText(/Recorded robot video and simulated commands/)).toBeVisible();
-  for (const name of ["Robot command connection", "Robot camera"]) {
+  for (const name of ["Simulated robot commands", "Recorded robot video"]) {
     await expect(page.locator("summary").filter({ hasText: name })).toContainText("Ready");
   }
 });
@@ -665,7 +665,7 @@ test("watches a protected simulated preview from a saved Lost target across tabs
   await expect(page.getByRole("button", { name: "Acquire control" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Start Search" })).toBeDisabled();
   await page.getByRole("radio", { name: "PS4 controller" }).check();
-  await expect(page.getByRole("listitem").filter({ hasText: "Laptop webcam" }).getByText("Inactive")).toBeVisible();
+  await expect(page.getByRole("listitem").filter({ hasText: "Simulated gesture input" }).getByText("Inactive")).toBeVisible();
   expect(sockets).toEqual(expect.arrayContaining([
     "ws://127.0.0.1:8110/api/v1/events", "ws://127.0.0.1:8110/api/v1/video/robot",
   ]));
@@ -803,6 +803,7 @@ test("preserves a 503 Health diagnostic during initialization", async ({ page })
   const gate = join(parent, "allow-initialization");
   await startBackend({ initializationGate: gate });
   await page.goto("/devices");
+  await expect(page.getByRole("status", { name: "Local application connection" })).toHaveText("Connecting to local records");
   await expect(page.getByText("Initializing services", { exact: true })).toBeVisible();
   await expect(page.locator("summary").filter({ hasText: "Managed storage" })).toContainText("Initializing");
   await page.getByRole("link", { name: "Objects / History" }).click();
@@ -822,6 +823,7 @@ test("shows degraded storage without presenting an empty object history", { tag:
   await startBackend();
   await loopbackOnly(page);
   await page.goto("/devices");
+  await expect(page.getByRole("status", { name: "Local application connection" })).toHaveText("Local records storage unavailable");
   await expect(page.getByText("Device readiness degraded", { exact: true })).toBeVisible();
   await expect(page.getByText(/saved database schema is incompatible/)).toBeVisible();
   await page.getByRole("link", { name: "Objects / History" }).click();
@@ -838,11 +840,19 @@ test("recovers protected records after the backend dies and starts on the same p
   await expect(page.getByText("7 days", { exact: true })).toBeVisible();
   await stopBackend();
   await expect(page.getByText("Settings unavailable", { exact: true })).toBeVisible({ timeout: 12_000 });
+  const connection = page.getByRole("status", { name: "Local application connection" });
+  await expect(connection).toHaveText("Local backend unreachable");
+  await page.getByRole("link", { name: "Dashboard" }).click();
+  await expect(page.getByText("Cannot reach the local backend", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Control Guide", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Match review and recovery" })).toBeVisible();
+  await page.getByRole("link", { name: "Settings", exact: true }).click();
   await startBackend();
   const replacementHealth = await page.waitForResponse((response) => response.url() === `${backend}/health` && response.status() === 200);
   expect((await replacementHealth.json()).backend_boot_id).not.toBe(firstBoot);
   await expect(page.getByText("7 days", { exact: true })).toBeVisible();
-  expect(requests.filter((value) => value === "GET /api/v1/bootstrap")).toHaveLength(2);
+  await expect(connection).toHaveText("Records connected · Search unavailable");
+  expect(requests.filter((value) => value === "GET /api/v1/bootstrap").length).toBeGreaterThanOrEqual(2);
 });
 
 test("finds and pages real registrations, opens protected references and uses Dashboard details offline", { tag: "@records-qualification" }, async ({ page }) => {
@@ -2005,7 +2015,7 @@ test("Phase 06 reports an unavailable recording without losing local records", a
   await startBackend({ phase06: "production" });
   await page.goto("/devices");
   await expect(page.getByText("Offline YOLOE and local input devices · Recorded robot video and simulated commands")).toBeVisible();
-  const camera = page.locator("summary").filter({ hasText: "Robot camera" });
+  const camera = page.locator("summary").filter({ hasText: "Recorded robot video" });
   await expect(camera).toContainText("Unavailable");
   await camera.click();
   await expect(camera.locator("..")).toContainText("Check that the configured robot recording is valid and readable");

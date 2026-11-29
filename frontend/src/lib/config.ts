@@ -8,11 +8,15 @@ export const PHASE_06_PROFILE = "phase-06-v1";
 export function localSearchPaths(profile?: FrontendProfile) {
   const profileId = profile?.evidence_kind === "Fixture" ? profile.profile_id : undefined;
   const integrated = profileId === PHASE_06_PROFILE;
+  const localGestures = integrated || profileId === LOCAL_GESTURES_PROFILE;
+  const localController = integrated || profileId === LOCAL_CONTROLLER_PROFILE;
   return {
     integrated,
     localMatching: integrated || profileId === LOCAL_YOLOE_PROFILE,
-    localGestures: integrated || profileId === LOCAL_GESTURES_PROFILE,
-    localController: integrated || profileId === LOCAL_CONTROLLER_PROFILE,
+    localGestures,
+    localController,
+    simulatedGestures: !!profileId && !localGestures,
+    simulatedController: !!profileId && !localController,
   };
 }
 
