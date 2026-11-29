@@ -1663,6 +1663,67 @@ def test_motion_generation_requires_a_post_rotation_display(tmp_path: Path) -> N
         wait_for(laf.http, "/snapshot", headers, lambda s: s["runtime"]["motion_permission"] == "Arming")
 
 
+def test_post_rotation_null_heartbeats_preserve_liveness_disarmed_and_expiry_pauses(tmp_path: Path) -> None:
+    phase06 = load_simulation("phase-06-v1")
+    assert phase06 is not None
+    lease: dict = {}
+    with service(tmp_path, qualification=phase06.profile) as laf, ready_search(laf, acquired=lease) as (
+        owner, start, events, video,
+    ):
+        headers = auth(owner)
+        wait_for(laf.http, "/snapshot", headers, lambda s: s["readiness"]["can_start"]["Controller"])
+        result = laf.http.post(API + "/sessions", headers=headers, json=start)
+        assert result.status_code == 201, result.text
+        session = result.json()["result"]["session"]["id"]
+        old_frame = frame(video)[0]
+        events.send(json.dumps(heartbeat(owner, lease, 2, old_frame, session_id=session)))
+        for _ in range(12):
+            update = event(events)
+            if update["type"] == "snapshot" and (
+                update["payload"]["runtime"]["control_generation"] > lease["control_generation"]
+            ):
+                break
+        generation = update["payload"]["runtime"]["control_generation"]
+        assert generation > lease["control_generation"]
+        lease["control_generation"] = generation
+
+        # Keep sending null liveness heartbeats past the 350 ms heartbeat deadline (within the 600 ms display deadline).
+        seq = 2
+        for _ in range(3):
+            sleep(0.10)
+            seq += 1
+            events.send(json.dumps(heartbeat(owner, lease, seq, None, session_id=session)))
+        current = wait_for(laf.http, "/snapshot", headers, lambda s: status(s, "Workspace") == "Ready")
+        assert current["active_session"]["state"] == "Searching"
+        assert status(current, "DisplayedRobotVideo") == "Unavailable"
+        assert current["runtime"]["motion_permission"] == "Disarmed"
+
+        # A post-rotation frame restores DisplayedRobotVideo and allows Arming.
+        recent = frame(video)[0]
+        while recent["capture_seq"] <= old_frame["capture_seq"] + 3:
+            recent = frame(video)[0]
+        seq += 1
+        events.send(json.dumps(heartbeat(owner, lease, seq, recent, session_id=session)))
+        wait_for(laf.http, "/snapshot", headers, lambda s: s["runtime"]["motion_permission"] == "Arming")
+
+        # Stopping heartbeats past the 350 ms bound still disarms, pauses with HeartbeatExpired, and does not auto-resume.
+        sleep(0.37)
+        paused = wait_for(laf.http, "/snapshot", headers, lambda s: s["active_session"]["state"] == "Paused")
+        assert paused["runtime"]["motion_permission"] == "Disarmed"
+        assert [f["cause"] for f in paused["failures"]] == ["HeartbeatExpired"]
+        assert not paused["readiness"]["can_resume"]
+        blocked_resume = laf.http.post(
+            f"{API}/sessions/{session}/actions",
+            headers=headers,
+            json={
+                "action": "resume", "action_id": str(uuid4()), "session_id": session,
+                "client_id": owner["client_id"], "client_lease_id": lease["client_lease_id"],
+                "expected_revision": paused["active_session"]["revision"],
+            },
+        )
+        assert blocked_resume.status_code in (403, 409)
+
+
 @pytest.mark.parametrize("mode", ["Gestures", "Controller"])
 def test_neutral_fresh_hold_and_release_drive_the_same_sink(tmp_path: Path, mode: str) -> None:
     with service(tmp_path) as laf:

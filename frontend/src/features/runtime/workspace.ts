@@ -178,6 +178,7 @@ export function openWorkspace({
   let handoffSession: string | undefined;
   let waitingForWorkspace = false;
   let awaitingDraw = false;
+  let rotationPending = false;
 
   function report(changes: Partial<WorkspaceView>) {
     if (disposed || !Object.entries(changes).some(([key, value]) => view[key as keyof WorkspaceView] !== value)) return;
@@ -222,6 +223,8 @@ export function openWorkspace({
     start = undefined;
     handoffSession = undefined;
     waitingForWorkspace = false;
+    awaitingDraw = false;
+    rotationPending = false;
     const hadControl = lease !== undefined;
     forgetLease();
     report({ acquiring: false, retryAcquisition: false, ...(message && hadControl && { message }) });
@@ -272,12 +275,18 @@ export function openWorkspace({
       lease = { ...lease, session: active.id, generation: next.lease.control_generation };
       handoffSession = active.id;
       waitingForWorkspace = true;
+      rotationPending = false;
     } else if (lease && active?.id === lease.session && next.lease.owner_client_id === context.client_id &&
         next.lease.control_generation > lease.generation) {
       // A consecutive owner snapshot can advance permission scope without transferring the lease.
       lease = { ...lease, generation: next.lease.control_generation };
       awaitingDraw = true;
+      rotationPending = true;
       robotVideo.forgetPresentation();
+      queueMicrotask(heartbeat);
+    } else if (lease && rotationPending && matchesAuthority(next, lease) &&
+        next.readiness.components.some((c) => c.component === "DisplayedRobotVideo" && c.status === "Ready")) {
+      rotationPending = false;
     }
     if (lease && !matchesAuthority(next, lease)) {
       clearControl("Control was released. Acquire control again when available.");
@@ -335,7 +344,7 @@ export function openWorkspace({
         if (surface.height !== image.height) surface.height = image.height;
         drawing.drawImage(image, 0, 0);
         if (drawing.isContextLost()) return false;
-        if (source === "robot" && awaitingDraw && !waitingForWorkspace) {
+        if (source === "robot" && (awaitingDraw || rotationPending) && !waitingForWorkspace) {
           awaitingDraw = false;
           queueMicrotask(heartbeat);
         }
@@ -373,13 +382,7 @@ export function openWorkspace({
   const robotVideo = video(robot, "robot");
   let webcamVideo: ReturnType<typeof video> | undefined;
 
-  function heartbeat() {
-    const current = lease;
-    if (!current || waitingForWorkspace || awaitingDraw) return;
-    checkSurface();
-    const frame = robotVideo.displayed();
-    if (current !== lease) return;
-    if (!frame) { reportIneligible("Control was released when the robot preview stopped updating.", false); return; }
+  function sendHeartbeat(current: NonNullable<typeof lease>, frame: ReturnType<typeof robotVideo.displayed>) {
     const accepted = events.current()?.heartbeat({
       type: "workspace_heartbeat", protocol_version: 1, backend_boot_id: context.backend_boot_id,
       client_id: context.client_id, client_lease_id: current.secret, session_id: current.session,
@@ -388,6 +391,21 @@ export function openWorkspace({
       workspace_operational: view.usable, displayed_robot_frame: frame,
     });
     if (!accepted) clearControl("The display heartbeat was rejected. Acquire control again when available.");
+  }
+
+  function heartbeat() {
+    const current = lease;
+    if (!current || waitingForWorkspace) return;
+    checkSurface();
+    if (current !== lease) return;
+    if (awaitingDraw) {
+      // Post-rotation, the backend cleared lease.displayed so null liveness keeps the lease alive without arming.
+      if (rotationPending) sendHeartbeat(current, null);
+      return;
+    }
+    const frame = robotVideo.displayed();
+    if (!frame) { reportIneligible("Control was released when the robot preview stopped updating.", false); return; }
+    sendHeartbeat(current, frame);
   }
 
   function checkSurface() {
@@ -451,6 +469,7 @@ export function openWorkspace({
       if (sessionId && sessionId === handoffSession) {
         handoffSession = undefined;
         awaitingDraw = true;
+        rotationPending = false;
         waitingForWorkspace = false;
         robotVideo.forgetPresentation();
       }
