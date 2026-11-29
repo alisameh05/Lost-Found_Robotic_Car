@@ -151,3 +151,31 @@ With the RTX 4050 Laptop GPU present (`torch.cuda.is_available() == True`, drive
 | Backend focused suites | Passed | `test_vision_worker.py` (`7` passed, CUDA worker `exitcode=0`); `test_realtime.py` (`109` passed, `final-realtime.xml`); `test_webcam.py` + `test_motion.py` + `test_motion_process.py` (`16` passed, `final-webcam-motion.xml`, `LAF_TEST_GESTURE_ASSETS` + `LAF_TEST_YOLOE_ASSETS`) |
 | Full backend suite (`final-backend-full.xml`) | 493/499 passed (exit 1) | `5` failures in `test_launcher.py` (`FileNotFoundError: [WinError 2]` spawning `pwsh`, which is not installed on PATH in this Windows PowerShell 5.1 shell) and `1` failure in `test_uno_serial.py::test_device_search_drives_and_reviews_the_displayed_camera_acquisition[Gestures]` (tight synthetic `uno_peer.exe` timing; focused retries passed `[Gestures]` in `final-uno-retry.xml` and `[Controller]` in `final-uno-retry2.xml`, with the other parameterization timing out in each retry) |
 | Static analysis & frontend checks | Passed | `ruff` (exit 0), `mypy` (`36` source files, exit 0), `generate-contracts.mjs --check` + `src/lib/fixtures` (`69` tests), `eslint` (exit 0), `next typegen` + `tsc --noEmit` (exit 0), `vitest` (`14` files / `92` tests), `next build` (exit 0) |
+
+### Recovery disconnect and launcher follow-up
+
+An instrumented native Gestures batch passed six of eight runs. Both failures had a normal browser-side close (`1005`, no status supplied) followed by `EventConnectionLost` while a newly acquired lease was active. One followed the deliberate `InputUnavailable` fault and one followed an `EmergencyStop` recovery. The backend received the disconnect before the next socket registered. The event projector reported no rejected envelope. The original failure trace lacked the HTTP read result and close call stack.
+
+A controlled production-browser replay aborted one `/snapshot` HTTP read after Acknowledge while health reported healthy storage. The HTTP refresh cleared the active workspace, and React cleanup closed the live events socket. The backend then revoked the lease. The frontend now keeps the ordered event snapshot for an already live workspace on a transient snapshot read failure. The runtime regression also covers the retryable `NOT_READY` snapshot response.
+
+The original failure signature recurred in host run 2 after that change. A subsequent instrumented Gestures run captured the initiating event. Input restoration committed session revision 5 without an Acknowledge receipt. Acknowledge used revision 4 and received HTTP 409 `REVISION_CONFLICT`. The client's conflict refresh explicitly closed `/events` before the backend revoked the lease and published `WorkspaceDisconnected`. The HTTP snapshot and health probes reported a valid same-boot snapshot and healthy storage. The trace is in `.local-runtime/results/issue109/socket-probe-r1/phase06-gestures-1795980599803`.
+
+Acknowledge now retries once with the server's newer revision and a fresh action ID if the same client still holds the session lease and the same failure IDs still need acknowledgment. An ineligible or second Acknowledge conflict uses an ordinary HTTP refresh while the event stream continues. A genuinely lost stream revokes the lease. Recovery still requires explicit Resume, neutral input, and a fresh hold.
+
+The launcher test helper prefers a runnable PowerShell 7 executable and falls back to Windows PowerShell 5.1. All six launcher tests passed on the normal PATH and again with `pwsh` and its WindowsApps alias excluded. The missing-Python diagnostic also passed with only the inaccessible `pwsh` alias visible before Windows PowerShell on PATH.
+
+The full backend sweep passed 491 of 499 tests in the sandbox. Six of the eight failed cases passed when rerun on the Windows host, including three hard-link or junction tests and the slow-consumer realtime test. Candidate continuity and the synthetic Uno Gestures replay failed again on the host. Both Uno modes passed an initial focused run. On a later focused pass, Controller passed and Gestures timed out during the held-direction sequence after `CommandUnavailable`. The JUnit files are in `.local-runtime/results/issue109/pr116-repairs-20261129-203444`.
+
+The production build of `50133e5` passed the frontend contracts, lint, type check, and all 98 unit tests. The Acknowledge regression cases failed before the revision retry and passed afterward.
+
+| Phase 06 repeat | Result |
+| --- | --- |
+| Ten five-case runs, one Playwright worker and zero retries | Eight clean exits and 48/50 tests passed. No `EventConnectionLost` or `HeartbeatExpired` occurred in the 30 replay traces. |
+| Controller | 10/10 passed. The 10.089–10.139 s windows recorded 101–104 captures, 101–104 draws, 100–102 inference exchanges and no revocations. |
+| Gestures | 9/10 passed. Run 5 stayed disarmed when the test expected a backward command. No revocation occurred in that replay. |
+| Native MediaPipe and CUDA | 9/10 passed. Run 10 reached two outstanding Acknowledge buttons and the single-button test locator failed. The 10.083–10.127 s windows recorded 101–104 captures, 100–104 draws, 100–103 inference exchanges, 121–126 gesture results and no window revocations. |
+| Worker shutdown | All 38 recorded CUDA worker exits across the replay traces had exit code 0. |
+
+Reports, logs and traces for every attempt are in `qualified-run-1` through `qualified-run-10` under the same local results directory. The two failures leave the ten-clean-run gate open.
+
+The full `npm run verify` reported 158 Chromium tests passed, one skipped for the unconfigured physical webcam, and one failed. The eight-worker suite recorded `HeartbeatExpired` in Gestures before the recovery journey began. The Controller and combined native workload passed in that suite. See `frontend-verify.log` and `frontend-full-traces` in the local results directory.
