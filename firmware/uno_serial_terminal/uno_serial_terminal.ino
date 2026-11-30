@@ -18,7 +18,9 @@ constexpr unsigned long BT_BAUD = 9600UL;
 constexpr uint8_t PIN_TRIG = 12;
 constexpr uint8_t PIN_ECHO = 13;
 constexpr unsigned long PROX_INTERVAL_MS = 250UL;
+constexpr unsigned long ECHO_MIN_RISE_DELAY_US = 100UL;
 constexpr unsigned long ECHO_RISE_TIMEOUT_US = 2000UL;
+constexpr unsigned long ECHO_MIN_PULSE_US = 60UL;
 constexpr unsigned long ECHO_FALL_TIMEOUT_US = 25000UL;
 constexpr unsigned long PROX_MAX_MM = 6000UL;
 
@@ -68,6 +70,17 @@ void stepProximity() {
     case PROX_IDLE: {
       if (bt.available() == 0 && (millis() - lastProxMs >= PROX_INTERVAL_MS)) {
         lastProxMs = millis();
+
+        // Detect an unplugged/floating Echo pin (connected HC-SR04 drives Echo LOW when idle).
+        pinMode(PIN_ECHO, INPUT_PULLUP);
+        delayMicroseconds(20);
+        const int pullupRead = digitalRead(PIN_ECHO);
+        pinMode(PIN_ECHO, INPUT);
+        if (pullupRead != LOW || digitalRead(PIN_ECHO) != LOW) {
+          bt.print(F("\nD:ERR\n"));
+          break;
+        }
+
         digitalWrite(PIN_TRIG, LOW);
         delayMicroseconds(2);
         digitalWrite(PIN_TRIG, HIGH);
@@ -80,8 +93,15 @@ void stepProximity() {
     }
     case PROX_WAIT_RISE: {
       if (digitalRead(PIN_ECHO) == HIGH) {
-        echoRiseUs = micros();
-        proxState = PROX_WAIT_FALL;
+        const unsigned long nowUs = micros();
+        if (nowUs - proxStateUs < ECHO_MIN_RISE_DELAY_US) {
+          // Reject crosstalk or contact-bounce spikes before the 8-cycle 40 kHz burst finishes.
+          proxState = PROX_IDLE;
+          bt.print(F("\nD:ERR\n"));
+        } else {
+          echoRiseUs = nowUs;
+          proxState = PROX_WAIT_FALL;
+        }
       } else if (micros() - proxStateUs >= ECHO_RISE_TIMEOUT_US) {
         proxState = PROX_IDLE;
         bt.print(F("\nD:ERR\n"));
@@ -93,7 +113,7 @@ void stepProximity() {
         const unsigned long durationUs = micros() - echoRiseUs;
         proxState = PROX_IDLE;
         const unsigned long mm = (durationUs * 343UL + 1000UL) / 2000UL;
-        if (mm >= 1UL && mm <= PROX_MAX_MM) {
+        if (durationUs >= ECHO_MIN_PULSE_US && mm >= 1UL && mm <= PROX_MAX_MM) {
           bt.print(F("\nD:"));
           bt.print(mm);
           bt.print('\n');
