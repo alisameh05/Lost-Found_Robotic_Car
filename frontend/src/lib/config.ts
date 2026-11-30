@@ -10,12 +10,16 @@ export function localSearchPaths(profile?: FrontendProfile) {
   const profileId = profile?.evidence_kind === "Fixture" ? profile.profile_id : undefined;
   const integrated = profileId === PHASE_06_PROFILE;
   const bleTerminal = profileId === BLE_TERMINAL_PROFILE;
+  const localGestures = integrated || bleTerminal || profileId === LOCAL_GESTURES_PROFILE;
+  const localController = integrated || bleTerminal || profileId === LOCAL_CONTROLLER_PROFILE;
   return {
     integrated,
     bleTerminal,
     localMatching: integrated || bleTerminal || profileId === LOCAL_YOLOE_PROFILE,
-    localGestures: integrated || bleTerminal || profileId === LOCAL_GESTURES_PROFILE,
-    localController: integrated || bleTerminal || profileId === LOCAL_CONTROLLER_PROFILE,
+    localGestures,
+    localController,
+    simulatedGestures: !!profileId && !localGestures,
+    simulatedController: !!profileId && !localController,
   };
 }
 

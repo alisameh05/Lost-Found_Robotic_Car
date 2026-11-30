@@ -89,3 +89,93 @@ The Controller and native MediaPipe windows peaked at 38.1% and 91.5% system CPU
 The full backend regression run passed 377 cases and reported four failures. Three passed on a focused rerun. `test_source_and_worker_resets_keep_rejection_and_require_deliberate_recovery` timed out waiting for the second candidate both on this branch and on the original `main` commit `2dee839`. The integrated CUDA browser replay verified suppression and re-entry while Paused before an explicit Resume.
 
 Hands-on operator qualification remains open. On the selected Integrated Camera, check live hand mapping, occlusion and viewpoint, preview orientation, end-to-end response, and capture disconnect/reopen. On the selected DualShock 4, check all four directions, release and diagonal, Circle with a held direction, focus loss, unplug/reconnect and timing with the simulated sink. The prior adapter reports preserve the camera identity and SDL/HID observations already measured.
+
+## Phase 08 short native replay
+
+The baseline was `42fbfeb312228be51ee92cd42f7c50b04ba09548` on a Lenovo 82XV with an Intel Core i7-13620H, 13.0 GiB detected RAM, and Windows 11 26H2 build 26300.9974 on the Balanced power plan. The NVIDIA GeForce RTX 4050 Laptop GPU reported driver 560.94 and 6,141 MiB dedicated VRAM. The native runtime used CPython 3.11.14, SQLite 3.50.4, FastAPI 0.163.2, MediaPipe 0.10.32, OpenCV contrib 4.11.0.86, Ultralytics 8.4.23, and PyTorch 2.6.0+cu124 on CUDA device 0. The browser build used Node 24.21.0, npm 11.19.0, Next.js 16.4.6, Playwright 1.65.1 and Chromium 159.0.8154.6. Package locks record the complete dependencies.
+
+| Local file used | Observed SHA-256 |
+| --- | --- |
+| `yoloe-26s-seg.pt` | `48f24206bc8680d60cbbfa296b0140da849669b9515058b72f5a945142df0654` |
+| `hand_landmarker.task` | `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1` |
+| `bus.jpg` | `c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63` |
+| `zidane.jpg` | `16d73869e3267a7d4ed00de8e860833bd1657c1b252e94c0c348277adc7b6edb` |
+| `right_hands.jpg` | `4b5134daa4cb60465535239535f9f74c2842aba3aa5fd30bf04ef5678f93d87f` |
+| `phase06/profile.json` | `4a168cec6fe6f8c84a65e94a599c77dffb90bf7b7593e46fea3cbe667e0d25ac` |
+| CPython `python.exe` | `77ce191aa5d30b17288a3d6adaf83813154998b8de82b82485d393d11ce47c58` |
+| `node.exe` | `ba4e6d110e8c1592a1ecd390f6b05f3da124b13871a5be62b341a07a853c6c32` |
+| `backend/requirements.lock` | `46198fdc2ede30712a3260163559a710fbecbf78aa0fe14628d1cda341ab3bb2` |
+| `experiments/vision/requirements.lock` | `7a268224173bfbaebcd315463b66839076ee123c77abfb0e3ffd6676e9933ff1` |
+| `frontend/package-lock.json` | `201cd3365da38f50820d72ba5712bf5fa61490f0e0dda207a7f5045fb748d3b2` |
+
+Run the same protected production browser workload. The browser driver creates the 640 × 360 quality-88 positive JPEG from `zidane.jpg` and uses the same size and quality for the flat RGB (45, 45, 45) negative frame. The reference and saved ROI are `bus.jpg` and (50, 390, 190, 510). The native webcam path crops `right_hands.jpg` to its first 360 columns, scales it to 480 px tall and centers it in a 640 × 480 frame. The replay driver uses the same 80 ms delivery cadence and sends the recorded pixels through the pinned CPU Hand Landmarker. The fixture stamps acquisition when it emits the pixels. The baseline counted the pacing wait in sample age, as DirectShow does for blocking reads without a source timestamp. The other selected-mode journeys simulate hand landmarks or DualShock 4 USB reports. Robot input, commands and proximity are fixtures. The matching model, protected HTTP/WebSocket traffic, browser drawing, and managed SQLite/media storage are real. The replay permits application traffic on loopback and denies network access in the worker. Windows network interfaces remained enabled. [Replay command](#replay-and-review-evidence) · [Browser driver](../frontend/e2e/records.spec.ts) · [Replay driver](tests/phase06_replay.py)
+
+### Baseline and isolation
+
+- The [Phase 07 repeat](PHASE_07_INTEGRATION.md#november-23-verification-record) recorded an `InputUnavailable` revocation, 222 Landmarker results across the run and zero YOLOE frame exchanges. The worker cannot exchange search frames after a required input pauses a search.
+- On current main, the first Chromium replay completed with 106 frame exchanges across the journey. The next two stopped at Search Setup with Webcam `Unavailable`, the other required paths Ready and zero frame exchanges. MediaPipe still returned 416 and 350 results. The baseline logs and browser traces retain all three outcomes.
+- The first standalone CUDA check returned detections and then raised `Local YOLOE worker has not exited`. The first focused retry passed. A deterministic spawned worker fixture reproduced an idle child being terminated before its EOF cleanup.
+- The deterministic webcam test reproduced the stale readiness signal when another acquisition arrived before MediaPipe completed. Timely results from the current capture epoch now prove recognition progress using their original acquisition timestamps. A result completed after a newer acquisition cannot stabilize or authorize a gesture. Camera loss and stale recognition still disarm under the 240 ms bound.
+- The worker receives EOF for orderly exit after draining an in-flight exchange. Shutdown can terminate and reap an unresponsive child. This timeout applies to process teardown. The worker startup, inference progress and input readiness bounds retain their existing values.
+- A focused run after separating recognition readiness still reproduced `InputUnavailable` during the simulated blocking read, with zero exchanges in the 10.18 s window. The prior acquisition was about 250 ms old when the next result arrived. The controlled replay now uses its known delivery timestamp. The real DirectShow adapter continues to use the start of the blocking read.
+- With the Windows launcher stdin pipe held open, the spawned worker never reported Ready. A protected supervisor regression showed AI stayed `Initializing` with missing assets. Polling the pipe for data or EOF before reading lets the worker report `MEDIA_UNAVAILABLE` and preserves launcher-driven shutdown.
+- After fixing supervised startup, one replay completed, one paused during a 296 ms MediaPipe call, and one lost webcam readiness at Start. All three workers exited with code 0. One-thread CPU preprocessing was evaluated but had no verified CUDA result before the host lost access to the GPU. The recorded results use the pinned model settings.
+
+### Changed revision evidence
+
+| Replay | Window | Robot acquisitions | Browser draws | YOLOE exchanges | Landmarker results |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Controller USB-report replay | 10.150 s | 101 | 101 | 101 | Inactive |
+| Real MediaPipe with recorded hand, temporary test shutdown signal | 10.173 s | 104 | 103 | 104 | 127 |
+| Real MediaPipe with recorded hand, production stdin supervision | 10.178 s | 101 | 102 | 101 | 126 |
+
+Both selected-mode journeys passed with the temporary test shutdown signal. The production-supervised native pass sustained the negative scene without a revocation, exercised a deliberate `InputUnavailable` pause and recovery, then displayed a positive match. Stop Search and launcher EOF ended the run. The backend and the original CUDA worker both exited with code 0. Both other production-supervised attempts also released their worker with code 0. One retained 31 exchanges before a timed-out gesture sample paused the session. The other lost webcam readiness during Start and stayed in Search Setup.
+
+The later installed-launcher check reached records readiness and exited cleanly. Its native retry reported `PROTOCOL_UNSUPPORTED` during worker startup. Windows listed the RTX 4050 as `Unknown / CM_PROB_PHANTOM`, PyTorch reported CUDA 12.4 with zero visible devices, and OpenCV 4.11.0 still exposed `aruco`. The earlier run results are preserved under `.local-runtime/results/issue109` (`baseline-browser`, `baseline-pinned-models.xml`, `baseline-pinned-model-retry.xml`, `changed-native-stop-signal`, `final-phase06`, `supervised-native-repeat`, `red-supervised-worker.xml`, `green-supervised-worker.xml`, `changed-backend-full.xml`, `final-affected-tests.xml`, `final-deterministic-retries.xml`).
+
+### Heartbeat rotation fix and repeatability check
+
+With the RTX 4050 Laptop GPU present (`torch.cuda.is_available() == True`, driver 560.94, all 6 SHA-256 asset hashes verified against the table above), a 5-run baseline (`heartbeat-baseline/run-1..5`) reproduced the intermittent `HeartbeatExpired` failure (`run-2` controller replay, plus `InputUnavailable` CPU MediaPipe spikes, `EventConnectionLost`, and a worker startup timeout across baseline runs, exiting 1 in all 5 runs):
+
+1. When the first post-rotation hold enters `Arming`, `backend/app/realtime.py` (`_rotate_motion_generation`) advances `control_generation` (for example 5 to 6) and clears `lease.displayed` without extending `lease.heartbeat_deadline`.
+2. In `heartbeat-baseline/run-2`, heartbeat `seq=124` (`gen=5`, `frame=lQz4UOfvCu-lnsyVxzumUZtZ`) arrived after rotation and received `accepted_old_generation` (no renewal). The client saw `gen=6`, set `awaitingDraw=true`, called `robotVideo.forgetPresentation()`, and skipped heartbeats while waiting for a draw.
+3. Frame `seq=330` (`k8WZDNeiqNB7KRcl-_SL5Erm`, captured 1 ms before rotation, `frame_cap_delta_ms=-1.0`) then drew and cleared `awaitingDraw=false`, so `seq=125` and `seq=126` (`gen=6`, `frame=k8WZDNeiqNB7KRcl-_SL5Erm`) received `accepted_pre_generation_frame` (no renewal).
+4. Because `awaitingDraw` had already cleared, drawing the first post-rotation frame (`dzqG6J-kYxjkWNCblVXw1F3C`, `seq=331`) waited for the next 100 ms interval (`seq=127`), which arrived at `62275.828` (`rejected:no_lease_or_connection`) after `HeartbeatExpired` had already fired at `62275.765` (`hb_rem_ms=-72.0`, `since_renew_ms=422.0`).
+
+`frontend/src/features/runtime/workspace.ts` now tracks `rotationPending` across a same-session `control_generation` advance until `DisplayedRobotVideo` reports `Ready`: it immediately sends a `null`-frame liveness heartbeat on rotation and on each 100 ms interval while `awaitingDraw` holds (keeping `lease.displayed=False` and `Motion=Disarmed`), and queues an immediate heartbeat on every robot draw until `DisplayedRobotVideo` becomes `Ready`. All Phase 06 timing bounds (`100 ms` heartbeat interval, `240 ms` input sample, `350 ms` heartbeat, `600 ms` display, `750 ms` capture age) remain unchanged.
+
+| Check | Outcome | Observed details |
+| --- | --- | --- |
+| Post-fix Phase 06 Playwright (`heartbeat-post-fix/run-1..10`) | 9/10 exit 0 | `0` `HeartbeatExpired` occurrences across all 10 runs (`30` tests); `Controller` passed `10/10` (`10.091 s–10.128 s`, `99–104` captures, `100–104` draws, `100–103` YOLOE exchanges, `0` window revocations); `Native MediaPipe + CUDA` passed `10/10` (`10.085 s–10.123 s`, `102–105` captures, `102–104` draws, `99–103` window YOLOE / `103–107` total, `124–127` window landmarker / `238–265` total, `0` window revocations, worker `exitcode=0` in `10/10`); `Gestures` passed `9/10` (`run-9` failed with `EventConnectionLost` after deliberate `InputUnavailable` before `Resume` enabled) |
+| Red/green heartbeat regressions | Passed | Frontend `workspace.test.ts` (`red-heartbeat-frontend.xml`: `2` failed before fix; `green-heartbeat-frontend.xml`: `2` passed after fix); Backend `test_realtime.py` (`green-heartbeat-backend.xml`: `1` passed) |
+| Backend focused suites | Passed | `test_vision_worker.py` (`7` passed, CUDA worker `exitcode=0`); `test_realtime.py` (`109` passed, `final-realtime.xml`); `test_webcam.py` + `test_motion.py` + `test_motion_process.py` (`16` passed, `final-webcam-motion.xml`, `LAF_TEST_GESTURE_ASSETS` + `LAF_TEST_YOLOE_ASSETS`) |
+| Full backend suite (`final-backend-full.xml`) | 493/499 passed (exit 1) | `5` failures in `test_launcher.py` (`FileNotFoundError: [WinError 2]` spawning `pwsh`, which is not installed on PATH in this Windows PowerShell 5.1 shell) and `1` failure in `test_uno_serial.py::test_device_search_drives_and_reviews_the_displayed_camera_acquisition[Gestures]` (tight synthetic `uno_peer.exe` timing; focused retries passed `[Gestures]` in `final-uno-retry.xml` and `[Controller]` in `final-uno-retry2.xml`, with the other parameterization timing out in each retry) |
+| Static analysis & frontend checks | Passed | `ruff` (exit 0), `mypy` (`36` source files, exit 0), `generate-contracts.mjs --check` + `src/lib/fixtures` (`69` tests), `eslint` (exit 0), `next typegen` + `tsc --noEmit` (exit 0), `vitest` (`14` files / `92` tests), `next build` (exit 0) |
+
+### Recovery disconnect and launcher follow-up
+
+An instrumented native Gestures batch passed six of eight runs. Both failures had a normal browser-side close (`1005`, no status supplied) followed by `EventConnectionLost` while a newly acquired lease was active. One followed the deliberate `InputUnavailable` fault and one followed an `EmergencyStop` recovery. The backend received the disconnect before the next socket registered. The event projector reported no rejected envelope. The original failure trace lacked the HTTP read result and close call stack.
+
+A controlled production-browser replay aborted one `/snapshot` HTTP read after Acknowledge while health reported healthy storage. The HTTP refresh cleared the active workspace, and React cleanup closed the live events socket. The backend then revoked the lease. The frontend now keeps the ordered event snapshot for an already live workspace on a transient snapshot read failure. The runtime regression also covers the retryable `NOT_READY` snapshot response.
+
+The original failure signature recurred in host run 2 after that change. A subsequent instrumented Gestures run captured the initiating event. Input restoration committed session revision 5 without an Acknowledge receipt. Acknowledge used revision 4 and received HTTP 409 `REVISION_CONFLICT`. The client's conflict refresh explicitly closed `/events` before the backend revoked the lease and published `WorkspaceDisconnected`. The HTTP snapshot and health probes reported a valid same-boot snapshot and healthy storage. The trace is in `.local-runtime/results/issue109/socket-probe-r1/phase06-gestures-1795980599803`.
+
+Acknowledge now retries once with the server's newer revision and a fresh action ID if the same client still holds the session lease and the same failure IDs still need acknowledgment. An ineligible or second Acknowledge conflict uses an ordinary HTTP refresh while the event stream continues. A genuinely lost stream revokes the lease. Recovery still requires explicit Resume, neutral input, and a fresh hold.
+
+The launcher test helper prefers a runnable PowerShell 7 executable and falls back to Windows PowerShell 5.1. All six launcher tests passed on the normal PATH and again with `pwsh` and its WindowsApps alias excluded. The missing-Python diagnostic also passed with only the inaccessible `pwsh` alias visible before Windows PowerShell on PATH.
+
+The full backend sweep passed 491 of 499 tests in the sandbox. Six of the eight failed cases passed when rerun on the Windows host, including three hard-link or junction tests and the slow-consumer realtime test. Candidate continuity and the synthetic Uno Gestures replay failed again on the host. Both Uno modes passed an initial focused run. On a later focused pass, Controller passed and Gestures timed out during the held-direction sequence after `CommandUnavailable`. The JUnit files are in `.local-runtime/results/issue109/pr116-repairs-20261129-203444`.
+
+The production build of `50133e5` passed the frontend contracts, lint, type check, and all 98 unit tests. The Acknowledge regression cases failed before the revision retry and passed afterward.
+
+| Phase 06 repeat | Result |
+| --- | --- |
+| Ten five-case runs, one Playwright worker and zero retries | Eight clean exits and 48/50 tests passed. No `EventConnectionLost` or `HeartbeatExpired` occurred in the 30 replay traces. |
+| Controller | 10/10 passed. The 10.089–10.139 s windows recorded 101–104 captures, 101–104 draws, 100–102 inference exchanges and no revocations. |
+| Gestures | 9/10 passed. Run 5 stayed disarmed when the test expected a backward command. No revocation occurred in that replay. |
+| Native MediaPipe and CUDA | 9/10 passed. Run 10 reached two outstanding Acknowledge buttons and the single-button test locator failed. The 10.083–10.127 s windows recorded 101–104 captures, 100–104 draws, 100–103 inference exchanges, 121–126 gesture results and no window revocations. |
+| Worker shutdown | All 38 recorded CUDA worker exits across the replay traces had exit code 0. |
+
+Reports, logs and traces for every attempt are in `qualified-run-1` through `qualified-run-10` under the same local results directory. The two failures leave the ten-clean-run gate open.
+
+The full `npm run verify` reported 158 Chromium tests passed, one skipped for the unconfigured physical webcam, and one failed. The eight-worker suite recorded `HeartbeatExpired` in Gestures before the recovery journey began. The Controller and combined native workload passed in that suite. See `frontend-verify.log` and `frontend-full-traces` in the local results directory.

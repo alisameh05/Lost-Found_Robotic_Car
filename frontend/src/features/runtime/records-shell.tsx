@@ -3,20 +3,17 @@
 import { useCallback, type ReactNode } from "react";
 import { RuntimeFrame } from "./runtime-shell";
 import { Notice } from "@/components/ui/feedback";
-import { PHASE_06_PROFILE } from "@/lib/config";
 import { createHttpTransport } from "@/lib/http-transport";
+import { recordsConnection } from "./records-connection";
 import { RuntimeProvider, useRuntimeView } from "./runtime-provider";
 
 function RecordsFrame({ children }: { children: ReactNode }) {
-  const { connected, loading, health, failedRead, profile } = useRuntimeView();
-  const connectedLabel = profile?.evidence_kind === "Device" ? "Device mode"
-    : profile?.profile_id === PHASE_06_PROFILE ? "Fixture mode · Backend simulation"
-    : profile ? "Backend simulation" : "Records connected · Search unavailable";
-  const status = connected ? connectedLabel
-    : health?.initialization === "Starting" || loading ? "Connecting to local records" : "Local records unavailable";
-  return <RuntimeFrame fixtureEnabled={false} modeLabel={status}>
-    {failedRead?.kind === "api-error" && failedRead.error.code === "STORAGE_UNAVAILABLE" &&
-      <Notice title="Local records storage unavailable" role="alert" tone="danger">{failedRead.error.message}</Notice>}
+  const view = useRuntimeView();
+  const connection = recordsConnection(view);
+  const failure = view.failedRead?.kind === "api-error" ? view.failedRead.error : undefined;
+  return <RuntimeFrame fixtureEnabled={false} modeLabel={connection.label}>
+    {failure?.code === "STORAGE_UNAVAILABLE" &&
+      <Notice title="Cannot access saved records" role="alert" tone="danger">{failure.message}</Notice>}
     {children}
   </RuntimeFrame>;
 }

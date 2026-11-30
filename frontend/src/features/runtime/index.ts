@@ -1,4 +1,5 @@
 export { readFixtureShell, readRecordsShell } from "./read-application";
+export { recordsConnection } from "./records-connection";
 export { DashboardFixtureControls } from "./dashboard-fixture-controls";
 export { DeletionNotice } from "./deletion-notice";
 export { RuntimeProvider, useApplicationRead, useRefreshRuntime, useRuntime, useRuntimeRead, useRuntimeView } from "./runtime-provider";

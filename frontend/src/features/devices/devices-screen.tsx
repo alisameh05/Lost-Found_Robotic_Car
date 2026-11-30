@@ -7,17 +7,17 @@ import { PageHeader } from "@/components/layout/page-header";
 import layout from "@/components/layout/support-page.module.css";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Notice } from "@/components/ui/feedback";
-import { DeletionNotice, useEligibleSearchSetup, useRefreshRuntime, useRuntime, useRuntimeView } from "@/features/runtime";
-import type { Component, ControlMode, Health } from "@/generated/api-v1";
+import { DeletionNotice, recordsConnection, useEligibleSearchSetup, useRefreshRuntime, useRuntime, useRuntimeView } from "@/features/runtime";
+import type { Component, ControlMode, FrontendProfile, Health } from "@/generated/api-v1";
 import { localSearchPaths } from "@/lib/config";
 import { searchSetupHref, supportHref, type SearchSetupContext } from "@/lib/search-setup-context";
-import { InactiveInput, PathRow, pathCheck, paths, ProximityAdvisory } from "./device-observations";
+import { InactiveInput, observedDevicePath, PathRow, ProximityAdvisory } from "./device-observations";
 import styles from "./devices.module.css";
 import { describeDeviceReadiness, deviceReadinessView, modeLabels } from "./readiness-summary";
 
 const connectionAndMatchingComponents = new Set<Component["component"]>(["Command", "RobotVideo", "AI"]);
 
-export function ReadinessNotice({ loading, disconnected, health, snapshotFailed, summary, mode, compact = false, integrated, bleTerminal }: {
+export function ReadinessNotice({ loading, disconnected, health, snapshotFailed, summary, mode, compact = false, profile }: {
   loading: boolean;
   disconnected?: boolean;
   health?: Health;
@@ -25,8 +25,7 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   summary: ReturnType<typeof describeDeviceReadiness>;
   mode: ControlMode;
   compact?: boolean;
-  integrated?: boolean;
-  bleTerminal?: boolean;
+  profile?: FrontendProfile;
 }) {
   if (loading) return <LoadingState label="Loading device readiness" announce={false} />;
   if (disconnected) return <Notice title="Backend unavailable" tone="danger">Connect the local application to see device observations.</Notice>;
@@ -53,8 +52,8 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   const label = modeLabels[mode];
   if (summary.status === "Unavailable") {
     const first = summary.unavailable[0];
-    const detail = compact ? undefined : <>Check {summary.unavailable.map((component) => paths[component].label).join(", ")}.
-      {" "}{pathCheck(first, integrated, bleTerminal)}</>;
+    const detail = compact ? undefined : <>Check {summary.unavailable.map((component) => observedDevicePath(component, profile).label).join(", ")}.
+      {" "}{observedDevicePath(first, profile).check}</>;
     return <Notice title={`${label} requirements unavailable`} tone="danger">{detail}</Notice>;
   }
   if (summary.status === "Initializing") {
@@ -67,20 +66,19 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   </Notice>;
 }
 
-function PathList({ observations, localMatching, integrated, bleTerminal }: {
+function PathList({ observations, profile }: {
   observations: Component[];
-  localMatching?: boolean;
-  integrated?: boolean;
-  bleTerminal?: boolean;
+  profile?: FrontendProfile;
 }) {
   return <ul className={styles.paths}>{observations.map((observation) =>
-    <PathRow key={observation.component} observation={observation} localMatching={localMatching}
-      integrated={integrated} bleTerminal={bleTerminal} />)}</ul>;
+    <PathRow key={observation.component} observation={observation} profile={profile} />)}</ul>;
 }
 
 export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
   const view = useRuntimeView();
-  const { integrated, bleTerminal, localMatching, localGestures, localController } = localSearchPaths(view.profile);
+  const profile = view.recordsMode ? view.profile : undefined;
+  const connection = view.recordsMode ? recordsConnection(view) : undefined;
+  const { integrated, bleTerminal, localMatching, localGestures, localController } = localSearchPaths(profile);
   const runtimeState = useRuntime();
   const refresh = useRefreshRuntime();
   const { context, checking } = useEligibleSearchSetup(setup);
@@ -102,6 +100,8 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
         ? "Selected USB DualShock 4 · Simulated robot video, commands, matching and gestures"
         : localMatching
         ? "Offline YOLOE · Simulated robot video, commands and input"
+        : connection?.kind === "simulation"
+        ? "Backend simulation · Scripted inputs, robot video, commands and matching"
         : "Check the paths required for the selected control mode."}
         actions={active ? (
           <div className={styles.mode}>
@@ -133,8 +133,9 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
       />
       <div className={styles.noticeRow}>
         <div role="status">
-          <ReadinessNotice loading={view.loading} disconnected={view.disconnected} health={view.health}
-            snapshotFailed={!!view.failedRead} summary={summary} mode={mode} integrated={integrated} bleTerminal={bleTerminal} />
+          <ReadinessNotice loading={connection ? connection.kind === "connecting" && !view.health : view.loading}
+            disconnected={view.disconnected || connection?.kind === "unreachable"} health={view.health}
+            snapshotFailed={!!view.failedRead} summary={summary} mode={mode} profile={profile} />
         </div>
         {canRefresh && (
           <Button onClick={refresh} pending={view.loading}>
@@ -148,7 +149,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
         {activeModeUnavailable && readiness && (
           <section aria-labelledby="reported-readiness-title">
             <h2 id="reported-readiness-title">Reported readiness</h2>
-            <PathList observations={readiness.components} localMatching={localMatching} integrated={integrated} bleTerminal={bleTerminal} />
+            <PathList observations={readiness.components} profile={profile} />
           </section>
         )}
         {summary.selected && (
@@ -157,12 +158,12 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
             <div className={styles.groups}>
               <div className={styles.selected}>
                 <h3>Selected-mode input</h3>
-                <PathList observations={[summary.selected]} integrated={integrated} bleTerminal={bleTerminal} />
+                <PathList observations={[summary.selected]} profile={profile} />
               </div>
               <div>
                 <h3>Shared connections and matching</h3>
                 <PathList observations={summary.shared.filter(({ component }) => connectionAndMatchingComponents.has(component))}
-                  localMatching={localMatching} integrated={integrated} bleTerminal={bleTerminal} />
+                  profile={profile} />
               </div>
               <div>
                 <h3>Shared application prerequisites</h3>
@@ -175,10 +176,10 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
           {summary.inactive && (
             <section aria-labelledby="inactive-title">
               <h2 id="inactive-title">Inactive in this mode</h2>
-              <InactiveInput input={summary.inactive} />
+              <InactiveInput input={summary.inactive} profile={profile} />
             </section>
           )}
-          <ProximityAdvisory reading={snapshot?.proximity} />
+          <ProximityAdvisory reading={snapshot?.proximity} simulated={connection?.kind === "simulation"} />
           {active && <p className={styles.muted}>For recovery, return to the active search to acknowledge restored causes and select Resume explicitly.</p>}
         </div>
       </div>

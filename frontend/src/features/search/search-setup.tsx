@@ -9,7 +9,7 @@ import { Panel } from "@/components/layout/panel";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Notice, StatusBadge } from "@/components/ui/feedback";
 import { ModeInstructions } from "@/features/control-guide";
-import { describeDeviceReadiness, devicePaths, localMatchingBlocker, pathCheck } from "@/features/devices";
+import { describeDeviceReadiness, localMatchingBlocker, observedDevicePath } from "@/features/devices";
 import { ObjectStatus, objectHref, RecordAbsent, RecordReadFailure, ReferenceImage } from "@/features/objects";
 import { searchActionKey, unresolved, useObjectRecord, useRefreshRuntime, useRuntime, useRuntimeView } from "@/features/runtime";
 import { componentNames, type ControlMode, type Object as ObjectRecord } from "@/generated/api-v1";
@@ -50,7 +50,9 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
   const refresh = useRefreshRuntime();
   const router = useRouter();
   const { snapshot, health, workspace, profile, recordsMode } = view;
-  const { integrated, localMatching, localGestures, localController } = localSearchPaths(profile);
+  const backendProfile = recordsMode ? profile : undefined;
+  const { integrated, localMatching, localGestures, localController, simulatedGestures, simulatedController } = localSearchPaths(backendProfile);
+  const simulatedInput = { Gestures: simulatedGestures, Controller: simulatedController };
   const deviceMode = profile?.evidence_kind === "Device";
   const showPreview = !recordsMode || (!!profile && object.status === "Lost" && !object.retention_grace && referenceDisplayed === true);
   const canvas = useRef<HTMLDivElement>(null);
@@ -103,23 +105,17 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
   const matcher = localMatching ? blockedPaths.find(({ component }) => component === "AI") : undefined;
   if (!notice && matcher) notice = localMatchingBlocker(matcher);
   if (!notice && localGestures && blockedPaths.some(({ component }) => component === "Webcam")) {
-    notice = pathCheck("Webcam", true);
+    notice = observedDevicePath("Webcam", backendProfile).check;
   }
   if (!notice && localController && blockedPaths.some(({ component }) => component === "Controller")) {
-    notice = pathCheck("Controller", true);
+    notice = observedDevicePath("Controller", backendProfile).check;
   }
   if (!notice && integrated && blockedPaths.some(({ component }) => component === "RobotVideo")) {
-    notice = pathCheck("RobotVideo", true);
+    notice = observedDevicePath("RobotVideo", backendProfile).check;
   }
   if (!notice && blockedPaths.length) {
-    const selected = required.selected;
-    const webcam = selected?.component === "Webcam";
-    const usesLocalInput = webcam ? localGestures : localController;
-    const missing = blockedPaths.map(({ component }) => devicePaths[component].label).join(", ");
-    const nextStep = selected && selected.status !== "Ready" && profile?.evidence_kind === "Fixture" && !usesLocalInput
-      ? "Restore the simulated " + (webcam ? "webcam" : "controller") + " input."
-      : "Open Devices for troubleshooting.";
-    notice = missing + " must report Ready. " + nextStep;
+    const missing = blockedPaths.map(({ component }) => observedDevicePath(component, backendProfile).label).join(", ");
+    notice = missing + " must report Ready. Open Devices for troubleshooting.";
   }
   if (!notice && workspace?.eventsLive && !previewLive) notice = "Wait for a fresh robot frame.";
 
@@ -150,14 +146,16 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
           <legend>Control mode</legend>
           {modes.map(({ value, label, detail, icon: Icon }) => <label className={styles.mode} key={value}>
             <Icon aria-hidden="true" size={24} />
-            <span><strong>{label}</strong><small>{!localController && localGestures && value === "Controller" ? "Simulated controller input."
-              : !localGestures && localController && value === "Gestures" ? "Simulated gesture input." : detail}</small></span>
+            <span><strong>{label}</strong><small>{simulatedInput[value]
+              ? observedDevicePath(value === "Gestures" ? "Webcam" : "Controller", backendProfile).label + "."
+              : detail}</small></span>
             <input type="radio" name="search-control-mode" value={value} checked={mode === value}
               aria-label={label} onChange={() => setMode(value)} />
           </label>)}
         </fieldset>
         <Panel className={`${styles.card} ${styles.instructions}`}>
-          <ModeInstructions mode={mode} title={mode === "Gestures" ? "Gesture instructions" : "PS4 instructions"} />
+          {simulatedInput[mode] ? <p>The backend supplies the control input for this mode.</p>
+            : <ModeInstructions mode={mode} title={mode === "Gestures" ? "Gesture instructions" : "PS4 instructions"} />}
           <Link href={supportHref("/control-guide", context)} onNavigate={releaseForNavigation}>Open Control Guide</Link>
         </Panel>
         <section aria-labelledby="setup-readiness-title" className={styles.column}>
@@ -176,12 +174,12 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
                 const Icon = inactive ? Minus : status === "Ready" ? Check : TriangleAlert;
                 return <li key={name}>
                   <span><Icon className={inactive ? styles.muted : status === "Ready" ? styles.success : styles.warning}
-                    size={16} aria-hidden="true" />{devicePaths[name].label}</span>
+                    size={16} aria-hidden="true" />{observedDevicePath(name, backendProfile).label}</span>
                   <span className={styles.muted}>{inactive ? "Inactive" : "Required"}</span>
                   <span className={status === "Ready" && !inactive ? styles.success : styles.muted}>{status}{!inactive && observation?.cause_codes.includes("PROTOCOL_UNSUPPORTED") && " · Unsupported protocol"}</span>
                 </li>;
               })}
-              <li><span>Proximity sensor</span><span className={styles.muted}>Advisory</span>
+              <li><span>{backendProfile?.evidence_kind === "Fixture" ? "Simulated proximity" : "Proximity sensor"}</span><span className={styles.muted}>Advisory</span>
                 <span>{snapshot?.proximity.state ?? "Unknown"}{snapshot?.proximity.state === "Unknown" && snapshot.proximity.warning_latched
                   ? " · Previous warning active" : ""}</span></li>
             </ul>
@@ -193,7 +191,7 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
     <footer className={styles.footer}>
       <div role="status" className={styles.feedback}>
         {ready ? <Notice tone="success" title="Ready to start">{recordsMode && !deviceMode
-          ? "Required paths are ready and the displayed robot frame is confirmed. Simulated motion stays disarmed."
+          ? "Required paths are ready and the displayed robot frame is confirmed. Commands are simulated."
           : "Required paths are ready and the robot preview is live."}</Notice>
           : notice ? <Notice tone="warning" title="Start blocked">{notice}</Notice>
           : <Notice title={spectator ? "Spectator" : workspace?.controlling ? "Checking the displayed frame" : "Preview only"}>

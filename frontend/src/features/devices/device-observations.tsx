@@ -3,7 +3,8 @@ import {
 } from "lucide-react";
 import { Panel } from "@/components/layout/panel";
 import { StatusBadge } from "@/components/ui/feedback";
-import type { Component, ComponentName, ErrorCode, Proximity } from "@/generated/api-v1";
+import type { Component, ComponentName, ErrorCode, FrontendProfile, Proximity } from "@/generated/api-v1";
+import { localSearchPaths } from "@/lib/config";
 import styles from "./devices.module.css";
 
 export const paths = {
@@ -27,23 +28,43 @@ const causes: Partial<Record<ErrorCode, string>> = {
   CLIENT_INVALID: "The application connection could not be verified.",
 };
 const tones = { Ready: "success", Initializing: "warning", Unavailable: "danger" } as const;
-const recordedSearchChecks: Partial<Record<ComponentName, string>> = {
-  Command: "Check the simulated command sink and local backend diagnostics.",
-  RobotVideo: "Check that the configured robot recording is valid and readable, then restart the disarmed backend.",
-  Webcam: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation.",
-  Controller: "Connect the configured DualShock 4 by USB and check that Windows recognizes it.",
-};
-const bleTerminalChecks: Partial<Record<ComponentName, string>> = {
-  Command: "Check that the paired HC-05 BLE module (FFE0/FFE1) is powered on and reachable in Windows Bluetooth.",
-  RobotVideo: "Check that the configured robot recording is valid and readable, or restart with the default fixture frame.",
-  Webcam: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation.",
-  Controller: "Connect the configured DualShock 4 by USB and check that Windows recognizes it.",
+const simulatedPaths: Partial<Record<ComponentName, { label: string; check: string }>> = {
+  Command: { label: "Simulated robot commands", check: "Check the simulated command sink and local backend diagnostics." },
+  RobotVideo: { label: "Simulated robot video", check: "Check the local backend and its camera sample." },
+  Webcam: { label: "Simulated gesture input", check: "Check the gesture input supplied by the local backend simulation." },
+  Controller: { label: "Simulated controller input", check: "Check the controller input supplied by the local backend simulation." },
+  AI: { label: "Simulated matching", check: "Check the matching status reported by the local backend simulation." },
 };
 
-export function pathCheck(component: ComponentName, integrated = false, bleTerminal = false) {
-  return (bleTerminal && bleTerminalChecks[component])
-    || (integrated && recordedSearchChecks[component])
-    || paths[component].check;
+export function observedDevicePath(component: ComponentName, profile?: FrontendProfile) {
+  const path = paths[component];
+  if (profile?.evidence_kind !== "Fixture") return path;
+  const sources = localSearchPaths(profile);
+  if (component === "Command" && sources.bleTerminal) {
+    return {
+      ...path,
+      label: "HC-05 BLE serial terminal",
+      check: "Check that the paired HC-05 BLE module (FFE0/FFE1) is powered on and reachable in Windows Bluetooth.",
+    };
+  }
+  if (component === "Webcam" && sources.localGestures) {
+    return { ...path, check: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation." };
+  }
+  if (component === "Controller" && sources.localController) {
+    return { ...path, check: "Connect the configured DualShock 4 by USB and check that Windows recognizes it." };
+  }
+  if (component === "RobotVideo" && sources.bleTerminal) {
+    return {
+      ...path,
+      label: "Recorded robot video",
+      check: "Check that the configured robot recording is valid and readable, or restart with the default fixture frame.",
+    };
+  }
+  if (component === "RobotVideo" && sources.integrated) {
+    return { ...path, label: "Recorded robot video", check: "Check that the configured robot recording is valid and readable, then restart the disarmed backend." };
+  }
+  if (component === "AI" && sources.localMatching) return path;
+  return { ...path, ...simulatedPaths[component] };
 }
 
 export function localMatchingBlocker(observation: Component) {
@@ -53,14 +74,13 @@ export function localMatchingBlocker(observation: Component) {
   return "Offline YOLOE is unavailable. Check the backend diagnostics.";
 }
 
-export function PathRow({ observation, localMatching, integrated, bleTerminal }: {
+export function PathRow({ observation, profile }: {
   observation: Component;
-  localMatching?: boolean;
-  integrated?: boolean;
-  bleTerminal?: boolean;
+  profile?: FrontendProfile;
 }) {
   const { component, status, cause_codes } = observation;
-  const { label, icon: Icon } = paths[component];
+  const { label, icon: Icon, check } = observedDevicePath(component, profile);
+  const { localMatching } = localSearchPaths(profile);
   const explanations = new Set(cause_codes.map((code) => causes[code]).filter(Boolean));
   return (
     <li>
@@ -73,15 +93,15 @@ export function PathRow({ observation, localMatching, integrated, bleTerminal }:
           {localMatching && component === "AI" && status !== "Ready"
             ? <p>{localMatchingBlocker(observation)}</p>
             : [...explanations].map((explanation) => <p key={explanation}>{explanation}</p>)}
-          <p>{pathCheck(component, integrated, bleTerminal)}</p>
+          <p>{check}</p>
         </div>
       </details>
     </li>
   );
 }
 
-export function InactiveInput({ input }: { input: Component }) {
-  const { label, icon: Icon } = paths[input.component];
+export function InactiveInput({ input, profile }: { input: Component; profile?: FrontendProfile }) {
+  const { label, icon: Icon } = observedDevicePath(input.component, profile);
   return (
     <Panel className={styles.sideCard}>
       <div className={styles.cardTitle}>
@@ -93,20 +113,21 @@ export function InactiveInput({ input }: { input: Component }) {
   );
 }
 
-export function ProximityAdvisory({ reading }: { reading?: Proximity }) {
+export function ProximityAdvisory({ reading, simulated }: { reading?: Proximity; simulated?: boolean }) {
   const state = reading?.state;
   const label = state === "Clear" ? "Clear" : state === "Warning" ? "Warning" : state === "Unknown" ? "Unknown" : "Unavailable";
+  const source = simulated ? "The simulation" : "The sensor";
   return (
     <section aria-labelledby="proximity-title">
       <h2 id="proximity-title">Advisory only</h2>
       <Panel className={styles.sideCard}>
         <div className={styles.cardTitle}>
-          <h3><Radar size={20} aria-hidden="true" />Proximity sensor</h3>
+          <h3><Radar size={20} aria-hidden="true" />{simulated ? "Simulated proximity" : "Proximity sensor"}</h3>
           <StatusBadge tone={state === "Clear" ? "success" : "warning"}>{label}</StatusBadge>
         </div>
-        {state === "Clear" && <p>The sensor reported a valid clear reading.</p>}
-        {state === "Warning" && <p>The sensor reported a nearby obstacle.</p>}
-        {state === "Unknown" && <p>No valid current reading. Check sensor availability.</p>}
+        {state === "Clear" && <p>{source} reported a valid clear reading.</p>}
+        {state === "Warning" && <p>{source} reported a nearby obstacle.</p>}
+        {state === "Unknown" && <p>{simulated ? "No valid current simulated reading." : "No valid current reading. Check sensor availability."}</p>}
         {!state && <p>Proximity feedback is unavailable.</p>}
         {state === "Unknown" && reading?.warning_latched && <p>The previous warning remains active until a valid clear reading.</p>}
       </Panel>

@@ -15,7 +15,7 @@ export type SearchFeedback = ({ stage: "sending" | "pending" | "unknown" }
 
 type ActionBody = StartRequest | SessionAction;
 type Action = { context: ClientContext; body: ActionBody; objectId: string; feedback: SearchFeedback;
-  request?: AbortController; timer?: ReturnType<typeof setTimeout>; retriedStop?: boolean };
+  request?: AbortController; timer?: ReturnType<typeof setTimeout>; retriedRevisionConflict?: boolean };
 
 export const searchActionKey = (kind: SearchIntent["kind"], id: string) => `${kind}:${id}`;
 export function unresolved(feedback?: SearchFeedback) {
@@ -23,14 +23,14 @@ export function unresolved(feedback?: SearchFeedback) {
 }
 
 export function openSearchActions({
-  transport, signal, notify, refresh, removed, ownsStopLease,
+  transport, signal, notify, refresh, removed, ownsRevisionRetry,
 }: {
   transport: ApplicationTransport;
   signal: AbortSignal;
   notify(feedback: Readonly<Record<string, SearchFeedback>>): void;
   refresh(code?: ApiError["code"]): void;
   removed?(objectId: string, sessionId: string): void;
-  ownsStopLease?(body: SessionAction, context: ClientContext): boolean;
+  ownsRevisionRetry?(body: SessionAction, context: ClientContext): boolean;
 }) {
   const actions = new Map<string, Action>();
   const interrupted = new Map<string, { objectId: string; feedback: SearchFeedback }>();
@@ -97,17 +97,18 @@ export function openSearchActions({
       if (!current(action) || !sameContext(action.context, context)) continue;
       const receipt = snapshot.operations.find((operation) => operation.action_id === action.body.action_id && operation.request_id === null);
       if (!receipt?.action_id || (receipt.persistence === "Pending" && action.feedback.stage === "pending")) continue;
-      if (receipt.persistence !== "Failed" || !retryStopAfterConflict(action, receipt.error)) accept(action, receipt);
+      if (receipt.persistence !== "Failed" || !retryRevisionConflict(action, receipt.error)) accept(action, receipt);
     }
   }
 
-  function retryStopAfterConflict(action: Action, error: ApiError): Promise<void> | undefined {
+  function retryRevisionConflict(action: Action, error: ApiError): Promise<void> | undefined {
     const { body, context } = action;
-    if (error.code !== "REVISION_CONFLICT" || !("action" in body) || body.action !== "stop" ||
-        error.revision === undefined || error.revision <= body.expected_revision ||
-        action.retriedStop || !ownsStopLease?.(body, context)) return;
+    if (error.code !== "REVISION_CONFLICT" || !("action" in body) ||
+        (body.action !== "stop" && body.action !== "acknowledge") || error.revision === undefined ||
+        error.revision <= body.expected_revision || action.retriedRevisionConflict ||
+        !ownsRevisionRetry?.(body, context)) return;
     // This attempt was definitively rejected. The new revision needs its own receipt identity.
-    action.retriedStop = true;
+    action.retriedRevisionConflict = true;
     action.body = { ...body, action_id: crypto.randomUUID(), expected_revision: error.revision };
     return send(action);
   }
@@ -143,18 +144,25 @@ export function openSearchActions({
       response = { kind: "unavailable" };
     }
     if (delivery.aborted || !current(action)) return;
-    if (response.kind === "api-error" && response.error.action_id !== body.action_id) {
-      const retry = retryStopAfterConflict(action, response.error);
+    if (response.kind === "api-error" && (response.error.action_id !== body.action_id ||
+        ("action" in body && body.action === "acknowledge" && response.error.code === "REVISION_CONFLICT"))) {
+      const retry = retryRevisionConflict(action, response.error);
       if (retry) return retry;
       action.feedback = { stage: "rejected", message: `${response.error.code} · ${response.error.message}` };
       publish();
-      refresh(response.error.code);
+      refresh("action" in body && body.action === "acknowledge" && response.error.code === "REVISION_CONFLICT"
+        ? undefined : response.error.code);
       return;
     }
     const data = response.kind === "ok" && conforms("MutationResponse", response.data) ? response.data : undefined;
     if (data?.persistence === "Failed" && data.action_id === body.action_id) {
-      const retry = retryStopAfterConflict(action, data.error);
+      const retry = retryRevisionConflict(action, data.error);
       if (retry) return retry;
+      if ("action" in body && body.action === "acknowledge" && data.error.code === "REVISION_CONFLICT") {
+        accept(action, data);
+        refresh();
+        return;
+      }
     }
     if (!data || !accept(action, data)) {
       action.feedback = { stage: "unknown" };

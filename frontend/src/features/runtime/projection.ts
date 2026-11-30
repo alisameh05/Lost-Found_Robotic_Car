@@ -56,9 +56,14 @@ export function openRuntimeProjection(transport: ApplicationTransport, recordsMo
   let handoffTimer: ReturnType<typeof setTimeout> | undefined;
   const searchActions = openSearchActions({ transport, signal: lifetime.signal,
     removed: (objectId, sessionId) => removeRecords([objectId], sessionId),
-    ownsStopLease: (body, submittedContext) => context === submittedContext && view.workspace?.eventsLive === true &&
-      view.snapshot?.active_session?.id === body.session_id &&
-      workspace?.actionScope(body.session_id)?.client_lease_id === body.client_lease_id,
+    ownsRevisionRetry: (body, submittedContext) => {
+      const snapshot = view.snapshot;
+      return snapshot !== undefined && context === submittedContext && view.workspace?.eventsLive === true &&
+        snapshot.active_session?.id === body.session_id &&
+        workspace?.actionScope(body.session_id)?.client_lease_id === body.client_lease_id &&
+        (body.action !== "acknowledge" || body.failure_ids.every((failureId) => snapshot.failures.some((failure) =>
+          failure.session_id === body.session_id && failure.failure_id === failureId && !failure.acknowledged)));
+    },
     notify: (feedback) => update({ searchActions: feedback }), refresh: (code) => {
       if (code === "REVISION_CONFLICT") workspace?.resynchronize();
       else void refresh();
@@ -203,7 +208,11 @@ export function openRuntimeProjection(transport: ApplicationTransport, recordsMo
       const ordered = workspace !== undefined;
       const received = status.kind === "ok" && validSnapshot(status.data, request.context.backend_boot_id)
         ? withoutRemovedOwners(status.data, view.removedOwners) : undefined;
-      const next = received && view.snapshot && view.snapshot.event_seq > received.event_seq ? view.snapshot : received;
+      // A live workspace's ordered event stream remains authoritative during a transient HTTP read failure.
+      const useEventSnapshot = ordered && view.workspace?.eventsLive && (status.kind === "unavailable" ||
+        (status.kind === "api-error" && status.error.code === "NOT_READY" && status.error.retryable));
+      const next = useEventSnapshot || (received && view.snapshot && view.snapshot.event_seq > received.event_seq)
+        ? view.snapshot : received;
       if (next && !ordered) {
         observeActiveSearch(next);
         searchActions.synchronize(next, request.context);
