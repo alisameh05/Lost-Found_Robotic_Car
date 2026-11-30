@@ -217,15 +217,27 @@ def open_ble_terminal(
         device = BLEDevice(resolved, None, None)
         client: BleakClient | None = None
         throughput_handle: Any = None
+        transport: BleTerminalTransport | None = None
         try:
-            candidate = BleakClient(
-                device,
-                winrt={"address_type": "public", "use_cached_services": False},
-            )
-            transport = BleTerminalTransport(runner, candidate, write_timeout)
-            runner.run(transport.connect())
-            client = candidate
-            throughput_handle = request_throughput_optimized(client)
+            for cached, services in ((True, [SERVICE]), (False, None)):
+                candidate = BleakClient(
+                    device,
+                    services=services,
+                    winrt={"address_type": "public", "use_cached_services": cached},
+                )
+                attempt = BleTerminalTransport(runner, candidate, write_timeout)
+                try:
+                    runner.run(attempt.connect())
+                    client = candidate
+                    transport = attempt
+                    throughput_handle = request_throughput_optimized(client)
+                    break
+                except (BleakError, OSError):
+                    with suppress(OSError, BleakError):
+                        runner.run(asyncio.wait_for(candidate.disconnect(), DISCONNECT_TIMEOUT))
+                    if not cached:
+                        raise
+            assert transport is not None
             yield transport
         except BleakError as error:
             raise OSError("The BLE serial terminal link is unavailable") from error
