@@ -54,7 +54,13 @@ from .simulation import (
     load_simulation,
 )
 from .storage import RecordsStorage, storage_unavailable
-from .webcam import Webcam, encode_preview, open_hand_landmarker, open_windows_camera
+from .webcam import (
+    Webcam,
+    encode_preview,
+    open_hand_landmarker,
+    open_windows_camera,
+    resolve_default_windows_camera,
+)
 
 PAGE_ERRORS = {
     "cursor_expired": (400, "CURSOR_EXPIRED", "Refresh the first page.", False),
@@ -177,11 +183,16 @@ def create_app(
                     LOCAL_VISION_PROFILE_NAME, PHASE_06_PROFILE_NAME,
                 ):
                     realtime.configure_local_vision(config.yoloe_assets, config.data_root / "vision", runtime.match_prompt)
-                if ((device or ble_terminal) and (webcam_identity is not None or webcam is not None)) or fixture in (
-                    LOCAL_GESTURES_PROFILE_NAME, PHASE_06_PROFILE_NAME,
+                if (
+                    ble_terminal
+                    or (device and (webcam_identity is not None or webcam is not None))
+                    or fixture in (LOCAL_GESTURES_PROFILE_NAME, PHASE_06_PROFILE_NAME)
                 ):
                     realtime.webcam = webcam or Webcam(
-                        profile, lambda: open_windows_camera(webcam_identity),
+                        profile,
+                        lambda: open_windows_camera(
+                            resolve_default_windows_camera(webcam_identity) if ble_terminal else webcam_identity
+                        ),
                         lambda: open_hand_landmarker(config.gesture_assets), encode_preview, clock=runtime.storage.monotonic,
                     )
                 if ((device or ble_terminal) and (controller_identity is not None or controller is not None)) or fixture in (

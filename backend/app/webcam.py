@@ -262,6 +262,17 @@ def directshow_devices() -> list[tuple[int, str, str]]:
     return [(device.index, device.name, device.path) for device in enumerate_cameras(cv.CAP_DSHOW)]
 
 
+def resolve_default_windows_camera(explicit_path: str | None) -> str | None:
+    """Return explicit_path if set, or auto-select an unambiguous DirectShow camera."""
+    if explicit_path and explicit_path.strip():
+        return explicit_path
+    devices = [(name, path) for _, name, path in directshow_devices() if path]
+    if len(devices) == 1:
+        return devices[0][1]
+    integrated = [path for name, path in devices if "integrated" in (name or "").casefold()]
+    return integrated[0] if len(integrated) == 1 else None
+
+
 @contextmanager
 def open_windows_camera(device_path: str | None) -> Iterator[ReadFrame]:
     if not device_path or version("opencv-contrib-python") != VERSIONS["opencv-contrib-python"]:
