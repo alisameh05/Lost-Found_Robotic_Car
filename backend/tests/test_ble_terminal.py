@@ -475,7 +475,7 @@ def test_ble_terminal_live_proximity_advisory_transitions_and_preserves_command_
             clear_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Clear")
             assert clear_snap["proximity"]["warning_latched"] is False
             assert clear_snap["proximity"]["distance_mm"] == 350
-            assert clear_snap["readiness"]["can_start"]["Controller"] is True
+            assert component(clear_snap, "Command")["status"] == "Ready"
 
             # Freshness timeout (> 1000 ms deadline) drops to Unknown without disturbing Command readiness.
             transport.push_rx(b"D:150\n")
