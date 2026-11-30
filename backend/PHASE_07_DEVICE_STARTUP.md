@@ -2,6 +2,8 @@
 
 Start the backend with `$env:LAF_BACKEND_MODE = 'device'` and `python -m backend.app`. Keep the frontend in `LAF_MODE=records`. Open Devices, or open Search Setup for a saved Lost target and select Gestures or Controller. The backend begins disarmed. Health, saved records, and Emergency Stop remain available while device requirements are missing. The existing `LAF_SIMULATION_PROFILE=phase-06-v1` selection continues to run the labeled [Phase 06 fixture](PHASE_06.md). For an explicit fixture launch, set `LAF_BACKEND_MODE=fixture` with that selection.
 
+For direct, unqualified HC-05 BLE GATT (`FFE0`/`FFE1`) ASCII commands (`F`/`B`/`L`/`R`/`S`) matching [uno_serial_terminal.ino](../firmware/uno_serial_terminal/uno_serial_terminal.ino), start with `./launch.ps1 -BluetoothTerminal` or set `$env:LAF_BACKEND_MODE = 'ble_terminal'` (optionally `$env:LAF_BLE_ADDRESS = 'C6:1F:72:B5:76:EA'` or `$env:LAF_BLE_NAME = 'HC-05'`). This runs the visibly labeled `ble-terminal-v1` profile (`evidence_kind: "Fixture"`) without requiring a `<LAF_DATA_ROOT>/device/` bundle and does not establish SM-2 Device qualification.
+
 Use the [Phase 07 integration handoff](PHASE_07_INTEGRATION.md) for the combined operator journey, failure cases, and connected evidence still required.
 
 ## T2 interface inventory

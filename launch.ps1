@@ -1,3 +1,9 @@
+param(
+    [switch]$BluetoothTerminal,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$ForwardArgs
+)
+
 $ErrorActionPreference = 'Stop'
 $launcherPython = $env:LAF_PYTHON
 if (-not $launcherPython) {
@@ -8,9 +14,16 @@ if (-not (Test-Path -LiteralPath $launcherPython -PathType Leaf)) {
 }
 
 $launcherPython = (Resolve-Path -LiteralPath $launcherPython).Path
+$launcherArgs = @()
+if ($BluetoothTerminal) {
+    $launcherArgs += '--bluetooth-terminal'
+}
+if ($ForwardArgs) {
+    $launcherArgs += $ForwardArgs
+}
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    & $launcherPython -u -m backend.launcher @args
+    & $launcherPython -u -m backend.launcher @launcherArgs
     exit $LASTEXITCODE
 } finally {
     Pop-Location

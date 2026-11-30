@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from dataclasses import replace
 from time import monotonic, perf_counter
 
 from fastapi import FastAPI, Request, WebSocket
@@ -9,6 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from PIL import Image
 
 from .ble_link import open_selected_ble
+from .ble_terminal_link import BleTerminalCommandLink, OpenTerminalTransport, open_ble_terminal
 from .camera_link import CameraLink, Exchange, open_http_exchange
 from .config import Config
 from .control import LeaseFailure, LeaseRejected, Revocation, parse_lease
@@ -42,6 +44,7 @@ from .runtime import PageError, RecordsRuntime
 from .search_input import parse_emergency, parse_search
 from .serial_link import OpenTransport, SerialCommandLink, Transport, open_selected
 from .simulation import (
+    BLE_TERMINAL_PROFILE_NAME,
     LOCAL_CONTROLLER_PROFILE_NAME,
     LOCAL_GESTURES_PROFILE_NAME,
     LOCAL_VISION_PROFILE_NAME,
@@ -109,18 +112,20 @@ def create_app(
     on_control_revoked: Callable[[Revocation], None] = _ignore_revocation, webcam: Webcam | None = None,
     controller: Controller | None = None, device_probes: Mapping[RobotPath, DeviceProbe] | None = None,
     command_transport: OpenTransport | None = None, camera_exchange: Exchange | None = None,
-    capability: str | None = None,
+    capability: str | None = None, ble_terminal_transport: OpenTerminalTransport | None = None,
 ) -> FastAPI:
     unavailable_code = "NOT_READY"
     device = None
+    ble_terminal = config.backend_mode == "ble_terminal"
     if config.backend_mode == "device":
         # Device mode takes precedence over any stale fixture environment settings or injection.
         simulation = None
         device = load_device_startup(config.data_root, device_probes or {})
         unavailable_code = device.profile_cause
     elif simulation is None:
+        selection = BLE_TERMINAL_PROFILE_NAME if ble_terminal else config.simulation_profile
         try:
-            simulation = load_simulation(config.simulation_profile, config.recorded_robot_jpeg)
+            simulation = load_simulation(selection, config.recorded_robot_jpeg)
         except IncompatibleProfile:
             unavailable_code = "PROTOCOL_UNSUPPORTED"
         except (OSError, ValueError, KeyError, Image.DecompressionBombError):
@@ -139,7 +144,8 @@ def create_app(
             if capability is not None:
                 runtime.capability = capability
             app.state.runtime = runtime
-            command = None
+            command: SerialCommandLink | BleTerminalCommandLink | None = None
+            active_simulation = simulation
             if device and device.command and profile:
                 selected = device.command
                 ack_deadline = profile.bound("command_ack_deadline_ms") / 1000
@@ -150,22 +156,40 @@ def create_app(
                         lambda: open_command(selected.interface, ack_deadline)
                     ), runtime.storage.monotonic, proximity_minimum=device.proximity_minimum,
                 )
-            realtime = runtime.enable_realtime(simulation, unavailable_code, on_channel_invalidated, on_control_revoked,
-                                               device=device, command=command)
+            elif ble_terminal and active_simulation is not None and profile:
+                command = BleTerminalCommandLink(
+                    ble_terminal_transport or (
+                        lambda: open_ble_terminal(config.ble_terminal_address, config.ble_terminal_name)
+                    ),
+                    clock=runtime.storage.monotonic,
+                    renew_interval=profile.bound("command_renewal_interval_ms") / 1000,
+                )
+                active_simulation = replace(active_simulation, command_sink=command)
+            realtime = runtime.enable_realtime(
+                active_simulation, unavailable_code, on_channel_invalidated, on_control_revoked,
+                device=device, command=command if isinstance(command, SerialCommandLink) else None,
+            )
             if profile:
-                fixture = config.simulation_profile if simulation else None
+                fixture = config.simulation_profile if active_simulation else None
                 webcam_identity = device.webcam_identity if device else config.webcam_device_path
                 controller_identity = device.controller_identity if device else config.controller_serial
-                if (device and config.yoloe_assets is not None) or fixture in (LOCAL_VISION_PROFILE_NAME, PHASE_06_PROFILE_NAME):
+                if ((device or ble_terminal) and config.yoloe_assets is not None) or fixture in (
+                    LOCAL_VISION_PROFILE_NAME, PHASE_06_PROFILE_NAME,
+                ):
                     realtime.configure_local_vision(config.yoloe_assets, config.data_root / "vision", runtime.match_prompt)
-                if (device and webcam_identity is not None) or fixture in (LOCAL_GESTURES_PROFILE_NAME, PHASE_06_PROFILE_NAME):
+                if ((device or ble_terminal) and (webcam_identity is not None or webcam is not None)) or fixture in (
+                    LOCAL_GESTURES_PROFILE_NAME, PHASE_06_PROFILE_NAME,
+                ):
                     realtime.webcam = webcam or Webcam(
                         profile, lambda: open_windows_camera(webcam_identity),
                         lambda: open_hand_landmarker(config.gesture_assets), encode_preview, clock=runtime.storage.monotonic,
                     )
-                if (device and controller_identity is not None) or fixture in (LOCAL_CONTROLLER_PROFILE_NAME, PHASE_06_PROFILE_NAME):
+                if ((device or ble_terminal) and (controller_identity is not None or controller is not None)) or fixture in (
+                    LOCAL_CONTROLLER_PROFILE_NAME, PHASE_06_PROFILE_NAME,
+                ):
                     deadline = (
-                        simulation.controller_deadline_seconds if simulation else profile.bound("input_sample_deadline_ms") / 1000
+                        active_simulation.controller_deadline_seconds if active_simulation
+                        else profile.bound("input_sample_deadline_ms") / 1000
                     )
                     realtime.controller = controller or Controller(
                         controller_identity, deadline, lambda: open_windows_controller(controller_identity),
@@ -173,7 +197,7 @@ def create_app(
                     )
             startup = asyncio.create_task(runtime.initialize())
             tasks: tuple[asyncio.Task[None], ...] = ()
-            if simulation:
+            if active_simulation:
                 tasks = (
                     asyncio.create_task(realtime.capture()), asyncio.create_task(realtime.maintain_projection()),
                     asyncio.create_task(realtime.maintain_control()),
@@ -198,7 +222,7 @@ def create_app(
             if realtime.local_vision:
                 tasks += (asyncio.create_task(realtime.maintain_local_vision()),
                           asyncio.create_task(realtime.maintain_continuity()))
-            elif simulation and simulation.inference:
+            elif active_simulation and active_simulation.inference:
                 tasks += (asyncio.create_task(realtime.maintain_inference()),)
             if realtime.webcam:
                 realtime.webcam.start()

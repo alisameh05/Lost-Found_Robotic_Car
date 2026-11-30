@@ -3,7 +3,14 @@ from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
-from backend.app.ble_link import CHARACTERISTIC, RECEIVE_LIMIT, SERVICE, BleTransport
+from backend.app.ble_link import (
+    CHARACTERISTIC,
+    RECEIVE_LIMIT,
+    SERVICE,
+    BleTransport,
+    close_throughput_request,
+    request_throughput_optimized,
+)
 from backend.app.uno_wire import DISCARD_PARTIAL, HELLO, Packet, WireVersionError, encode
 
 
@@ -56,3 +63,11 @@ def test_ble_requires_write_and_notify_and_surfaces_failed_write():
         with pytest.raises(OSError):
             transport.write(DISCARD_PARTIAL + encode(Packet(HELLO, sequence=1)))
         client.write_gatt_char.assert_awaited_once_with(characteristic, DISCARD_PARTIAL, response=True)
+
+
+def test_throughput_request_closes_cleanly():
+    handle = Mock()
+    close_throughput_request(handle)
+    handle.close.assert_called_once_with()
+    close_throughput_request(None)
+    assert request_throughput_optimized(Mock(_backend=None)) is None

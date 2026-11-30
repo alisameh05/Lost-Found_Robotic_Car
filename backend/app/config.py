@@ -24,6 +24,8 @@ class Config:
     gesture_assets: Path | None = None
     controller_serial: str | None = None
     backend_mode: str | None = None
+    ble_terminal_address: str | None = None
+    ble_terminal_name: str = "HC-05"
 
     @property
     def host(self) -> str:
@@ -58,12 +60,14 @@ class Config:
         if frontend == backend:
             raise ValueError("LAF_FRONTEND_PORT and LAF_BACKEND_PORT must be different.")
         mode = os.environ.get("LAF_BACKEND_MODE")
-        if mode not in (None, "fixture", "device"):
-            raise ValueError("LAF_BACKEND_MODE must be fixture or device.")
+        if mode not in (None, "fixture", "device", "ble_terminal"):
+            raise ValueError("LAF_BACKEND_MODE must be fixture, device, or ble_terminal.")
         assets = os.environ.get("LAF_YOLOE_ASSETS")
         robot = os.environ.get("LAF_RECORDED_ROBOT_JPEG")
         gesture_assets = os.environ.get("LAF_GESTURE_ASSETS")
+        ble_address = (os.environ.get("LAF_BLE_ADDRESS") or "").strip() or None
+        ble_name = (os.environ.get("LAF_BLE_NAME") or "HC-05").strip() or "HC-05"
         return cls(root, frontend, backend, os.environ.get("LAF_SIMULATION_PROFILE"),
                    Path(assets).absolute() if assets else None, Path(robot).absolute() if robot else None,
                    os.environ.get("LAF_WEBCAM_DEVICE_PATH"), Path(gesture_assets).absolute() if gesture_assets else None,
-                   os.environ.get("LAF_CONTROLLER_SERIAL"), mode)
+                   os.environ.get("LAF_CONTROLLER_SERIAL"), mode, ble_address, ble_name)

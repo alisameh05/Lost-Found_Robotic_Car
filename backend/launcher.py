@@ -137,6 +137,8 @@ def wait_for_startup(
                                 if part["component"] == "QualificationProfile"), None)
                 if profile is None or profile["status"] != "Ready":
                     print("Device qualification is unavailable. Records are available with motion disarmed.")
+            elif config.backend_mode == "ble_terminal":
+                print("Serial Bluetooth Terminal mode active (unqualified HC-05 BLE commands).")
             print("Open Devices to inspect readiness. Press Enter to shut down.")
             return
         stop.wait(0.2)
@@ -160,8 +162,11 @@ def finish_process(process: subprocess.Popen[bytes], service: str, grace: float)
         return False
 
 
-def launch(*, open_browser: bool) -> int:
-    os.environ.setdefault("LAF_BACKEND_MODE", "device")
+def launch(*, open_browser: bool, bluetooth_terminal: bool = False) -> int:
+    if bluetooth_terminal:
+        os.environ["LAF_BACKEND_MODE"] = "ble_terminal"
+    else:
+        os.environ.setdefault("LAF_BACKEND_MODE", "device")
     for name in ("LAF_YOLOE_ASSETS", "LAF_GESTURE_ASSETS"):
         os.environ.setdefault(name, str(ROOT / ".local-runtime/assets"))
     config = Config.from_environment()
@@ -226,12 +231,16 @@ def launch(*, open_browser: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-browser", action="store_true", help="Leave browser navigation to the operator.")
+    parser.add_argument(
+        "--bluetooth-terminal", action="store_true",
+        help="Run opt-in Serial Bluetooth Terminal mode (unqualified HC-05 BLE F/B/L/R/S commands).",
+    )
     args = parser.parse_args()
     if sys.platform != "win32" or sys.version_info[:2] != (3, 11):
         print("Use the installed Windows Python 3.11 application runtime.", file=sys.stderr)
         return 1
     try:
-        return launch(open_browser=not args.no_browser)
+        return launch(open_browser=not args.no_browser, bluetooth_terminal=args.bluetooth_terminal)
     except (LaunchError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

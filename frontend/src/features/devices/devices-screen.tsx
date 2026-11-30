@@ -17,7 +17,7 @@ import { describeDeviceReadiness, deviceReadinessView, modeLabels } from "./read
 
 const connectionAndMatchingComponents = new Set<Component["component"]>(["Command", "RobotVideo", "AI"]);
 
-export function ReadinessNotice({ loading, disconnected, health, snapshotFailed, summary, mode, compact = false, integrated }: {
+export function ReadinessNotice({ loading, disconnected, health, snapshotFailed, summary, mode, compact = false, integrated, bleTerminal }: {
   loading: boolean;
   disconnected?: boolean;
   health?: Health;
@@ -26,6 +26,7 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   mode: ControlMode;
   compact?: boolean;
   integrated?: boolean;
+  bleTerminal?: boolean;
 }) {
   if (loading) return <LoadingState label="Loading device readiness" announce={false} />;
   if (disconnected) return <Notice title="Backend unavailable" tone="danger">Connect the local application to see device observations.</Notice>;
@@ -53,7 +54,7 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   if (summary.status === "Unavailable") {
     const first = summary.unavailable[0];
     const detail = compact ? undefined : <>Check {summary.unavailable.map((component) => paths[component].label).join(", ")}.
-      {" "}{pathCheck(first, integrated)}</>;
+      {" "}{pathCheck(first, integrated, bleTerminal)}</>;
     return <Notice title={`${label} requirements unavailable`} tone="danger">{detail}</Notice>;
   }
   if (summary.status === "Initializing") {
@@ -66,18 +67,20 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   </Notice>;
 }
 
-function PathList({ observations, localMatching, integrated }: {
+function PathList({ observations, localMatching, integrated, bleTerminal }: {
   observations: Component[];
   localMatching?: boolean;
   integrated?: boolean;
+  bleTerminal?: boolean;
 }) {
   return <ul className={styles.paths}>{observations.map((observation) =>
-    <PathRow key={observation.component} observation={observation} localMatching={localMatching} integrated={integrated} />)}</ul>;
+    <PathRow key={observation.component} observation={observation} localMatching={localMatching}
+      integrated={integrated} bleTerminal={bleTerminal} />)}</ul>;
 }
 
 export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
   const view = useRuntimeView();
-  const { integrated, localMatching, localGestures, localController } = localSearchPaths(view.profile);
+  const { integrated, bleTerminal, localMatching, localGestures, localController } = localSearchPaths(view.profile);
   const runtimeState = useRuntime();
   const refresh = useRefreshRuntime();
   const { context, checking } = useEligibleSearchSetup(setup);
@@ -89,7 +92,9 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
 
   return (
     <div className={layout.page}>
-      <PageHeader title="Devices" description={integrated
+      <PageHeader title="Devices" description={bleTerminal
+        ? "Serial Bluetooth Terminal (HC-05 BLE) · Unqualified direct F/B/L/R/S commands"
+        : integrated
         ? "Offline YOLOE and local input devices · Recorded robot video and simulated commands"
         : localGestures
         ? "Local webcam gestures · Simulated robot video, commands, matching and controller"
@@ -129,7 +134,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
       <div className={styles.noticeRow}>
         <div role="status">
           <ReadinessNotice loading={view.loading} disconnected={view.disconnected} health={view.health}
-            snapshotFailed={!!view.failedRead} summary={summary} mode={mode} integrated={integrated} />
+            snapshotFailed={!!view.failedRead} summary={summary} mode={mode} integrated={integrated} bleTerminal={bleTerminal} />
         </div>
         {canRefresh && (
           <Button onClick={refresh} pending={view.loading}>
@@ -143,7 +148,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
         {activeModeUnavailable && readiness && (
           <section aria-labelledby="reported-readiness-title">
             <h2 id="reported-readiness-title">Reported readiness</h2>
-            <PathList observations={readiness.components} localMatching={localMatching} integrated={integrated} />
+            <PathList observations={readiness.components} localMatching={localMatching} integrated={integrated} bleTerminal={bleTerminal} />
           </section>
         )}
         {summary.selected && (
@@ -152,12 +157,12 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
             <div className={styles.groups}>
               <div className={styles.selected}>
                 <h3>Selected-mode input</h3>
-                <PathList observations={[summary.selected]} integrated={integrated} />
+                <PathList observations={[summary.selected]} integrated={integrated} bleTerminal={bleTerminal} />
               </div>
               <div>
                 <h3>Shared connections and matching</h3>
                 <PathList observations={summary.shared.filter(({ component }) => connectionAndMatchingComponents.has(component))}
-                  localMatching={localMatching} integrated={integrated} />
+                  localMatching={localMatching} integrated={integrated} bleTerminal={bleTerminal} />
               </div>
               <div>
                 <h3>Shared application prerequisites</h3>

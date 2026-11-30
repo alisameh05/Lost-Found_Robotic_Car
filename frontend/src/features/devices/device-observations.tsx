@@ -33,9 +33,17 @@ const recordedSearchChecks: Partial<Record<ComponentName, string>> = {
   Webcam: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation.",
   Controller: "Connect the configured DualShock 4 by USB and check that Windows recognizes it.",
 };
+const bleTerminalChecks: Partial<Record<ComponentName, string>> = {
+  Command: "Check that the paired HC-05 BLE module (FFE0/FFE1) is powered on and reachable in Windows Bluetooth.",
+  RobotVideo: "Check that the configured robot recording is valid and readable, or restart with the default fixture frame.",
+  Webcam: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation.",
+  Controller: "Connect the configured DualShock 4 by USB and check that Windows recognizes it.",
+};
 
-export function pathCheck(component: ComponentName, integrated = false) {
-  return (integrated && recordedSearchChecks[component]) || paths[component].check;
+export function pathCheck(component: ComponentName, integrated = false, bleTerminal = false) {
+  return (bleTerminal && bleTerminalChecks[component])
+    || (integrated && recordedSearchChecks[component])
+    || paths[component].check;
 }
 
 export function localMatchingBlocker(observation: Component) {
@@ -45,10 +53,11 @@ export function localMatchingBlocker(observation: Component) {
   return "Offline YOLOE is unavailable. Check the backend diagnostics.";
 }
 
-export function PathRow({ observation, localMatching, integrated }: {
+export function PathRow({ observation, localMatching, integrated, bleTerminal }: {
   observation: Component;
   localMatching?: boolean;
   integrated?: boolean;
+  bleTerminal?: boolean;
 }) {
   const { component, status, cause_codes } = observation;
   const { label, icon: Icon } = paths[component];
@@ -64,7 +73,7 @@ export function PathRow({ observation, localMatching, integrated }: {
           {localMatching && component === "AI" && status !== "Ready"
             ? <p>{localMatchingBlocker(observation)}</p>
             : [...explanations].map((explanation) => <p key={explanation}>{explanation}</p>)}
-          <p>{pathCheck(component, integrated)}</p>
+          <p>{pathCheck(component, integrated, bleTerminal)}</p>
         </div>
       </details>
     </li>
