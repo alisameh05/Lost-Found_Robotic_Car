@@ -78,7 +78,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
   const view = useRuntimeView();
   const profile = view.recordsMode ? view.profile : undefined;
   const connection = view.recordsMode ? recordsConnection(view) : undefined;
-  const { integrated, bleTerminal, localMatching, localGestures, localController } = localSearchPaths(profile);
+  const { integrated, bleTerminal, localMatching, localGestures, localController, simulatedProximity } = localSearchPaths(profile);
   const runtimeState = useRuntime();
   const refresh = useRefreshRuntime();
   const { context, checking } = useEligibleSearchSetup(setup);
@@ -179,7 +179,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
               <InactiveInput input={summary.inactive} profile={profile} />
             </section>
           )}
-          <ProximityAdvisory reading={snapshot?.proximity} simulated={connection?.kind === "simulation"} />
+          <ProximityAdvisory reading={snapshot?.proximity} simulated={simulatedProximity} />
           {active && <p className={styles.muted}>For recovery, return to the active search to acknowledge restored causes and select Resume explicitly.</p>}
         </div>
       </div>

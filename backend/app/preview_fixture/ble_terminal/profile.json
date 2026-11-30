@@ -2,8 +2,8 @@
   "profile_id": "ble-terminal-v1",
   "protocol_version": 1,
   "evidence_kind": "Fixture",
-  "evidence_manifest_sha256": "cbc1cb1c13b52178622b7cade2464f46e002905d3a051ed19c36ac323c793538",
-  "device_protocol_manifest_sha256": "eaa0e1c47f484e29b01b81de626c9aa3fa80ebd1a8430d601a748b5acffe1153",
+  "evidence_manifest_sha256": "301fefe40f9d90cd65fdef09437fa4cec436cd0578b4fcd8f6233ee016767203",
+  "device_protocol_manifest_sha256": "cb7da78cadf7ada88949274611558a435ac6f96ab14a706f671702e8b535bc99",
   "max_header_bytes": 2048,
   "max_frame_bytes": 131072,
   "max_frame_width": 640,
@@ -27,9 +27,9 @@
   "command_renewal_interval_ms": 150,
   "challenge_lifetime_ms": 500,
   "firmware_expiry_ms": 600,
-  "proximity_sample_deadline_ms": 200,
-  "proximity_warning_mm": 150,
-  "proximity_clear_mm": 230,
+  "proximity_sample_deadline_ms": 1000,
+  "proximity_warning_mm": 200,
+  "proximity_clear_mm": 300,
   "proximity_clear_samples": 3,
   "proximity_max_distance_mm": 2000
 }

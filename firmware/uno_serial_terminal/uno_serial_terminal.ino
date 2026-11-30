@@ -14,13 +14,31 @@ constexpr uint8_t PIN_BT_RX = 2;
 constexpr uint8_t PIN_BT_TX = 3;
 constexpr unsigned long BT_BAUD = 9600UL;
 
+// HC-SR04 ultrasonic advisory pins matching firmware/UNO_PROXIMITY.md
+constexpr uint8_t PIN_TRIG = 12;
+constexpr uint8_t PIN_ECHO = 13;
+constexpr unsigned long PROX_INTERVAL_MS = 250UL;
+constexpr unsigned long ECHO_RISE_TIMEOUT_US = 2000UL;
+constexpr unsigned long ECHO_FALL_TIMEOUT_US = 25000UL;
+constexpr unsigned long PROX_MAX_MM = 6000UL;
+
 constexpr uint8_t MOTOR_SPEED = 200;
 constexpr unsigned long DEADMAN_MS = 600UL;
+
+enum ProxState : uint8_t {
+  PROX_IDLE,
+  PROX_WAIT_RISE,
+  PROX_WAIT_FALL,
+};
 
 SoftwareSerial bt(PIN_BT_RX, PIN_BT_TX);
 
 bool moving = false;
 unsigned long lastDriveMs = 0;
+ProxState proxState = PROX_IDLE;
+unsigned long lastProxMs = 0;
+unsigned long proxStateUs = 0;
+unsigned long echoRiseUs = 0;
 
 void stopMotors() {
   analogWrite(PIN_ENA, 0);
@@ -45,6 +63,52 @@ void applyDirection(uint8_t in1, uint8_t in2, uint8_t in3, uint8_t in4) {
   lastDriveMs = millis();
 }
 
+void stepProximity() {
+  switch (proxState) {
+    case PROX_IDLE: {
+      if (bt.available() == 0 && (millis() - lastProxMs >= PROX_INTERVAL_MS)) {
+        lastProxMs = millis();
+        digitalWrite(PIN_TRIG, LOW);
+        delayMicroseconds(2);
+        digitalWrite(PIN_TRIG, HIGH);
+        delayMicroseconds(10);
+        digitalWrite(PIN_TRIG, LOW);
+        proxStateUs = micros();
+        proxState = PROX_WAIT_RISE;
+      }
+      break;
+    }
+    case PROX_WAIT_RISE: {
+      if (digitalRead(PIN_ECHO) == HIGH) {
+        echoRiseUs = micros();
+        proxState = PROX_WAIT_FALL;
+      } else if (micros() - proxStateUs >= ECHO_RISE_TIMEOUT_US) {
+        proxState = PROX_IDLE;
+        bt.print(F("\nD:ERR\n"));
+      }
+      break;
+    }
+    case PROX_WAIT_FALL: {
+      if (digitalRead(PIN_ECHO) == LOW) {
+        const unsigned long durationUs = micros() - echoRiseUs;
+        proxState = PROX_IDLE;
+        const unsigned long mm = (durationUs * 343UL + 1000UL) / 2000UL;
+        if (mm >= 1UL && mm <= PROX_MAX_MM) {
+          bt.print(F("\nD:"));
+          bt.print(mm);
+          bt.print('\n');
+        } else {
+          bt.print(F("\nD:ERR\n"));
+        }
+      } else if (micros() - echoRiseUs >= ECHO_FALL_TIMEOUT_US) {
+        proxState = PROX_IDLE;
+        bt.print(F("\nD:ERR\n"));
+      }
+      break;
+    }
+  }
+}
+
 void setup() {
   pinMode(PIN_IN1, OUTPUT);
   pinMode(PIN_IN2, OUTPUT);
@@ -53,6 +117,10 @@ void setup() {
   pinMode(PIN_ENA, OUTPUT);
   pinMode(PIN_ENB, OUTPUT);
   stopMotors();
+
+  pinMode(PIN_TRIG, OUTPUT);
+  digitalWrite(PIN_TRIG, LOW);
+  pinMode(PIN_ECHO, INPUT);
 
   Serial.begin(115200);
   bt.begin(BT_BAUD);
@@ -97,4 +165,6 @@ void loop() {
         break;
     }
   }
+
+  stepProximity();
 }

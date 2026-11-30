@@ -9,6 +9,7 @@ import { observedDevicePath, deviceReadinessView, modeLabels, ReadinessNotice } 
 import { objectHref, ObjectStatus, RecordTime, RegisterLink, sessionHref, SessionSummary } from "@/features/objects";
 import { DashboardFixtureControls, recordsConnection, useRefreshRuntime, useRuntimeView, type RuntimeView } from "@/features/runtime";
 import type { ComponentName } from "@/generated/api-v1";
+import { localSearchPaths } from "@/lib/config";
 import { useRecentRecords } from "./recent-records";
 import styles from "./dashboard.module.css";
 
@@ -80,6 +81,7 @@ function DeviceReadiness({ view, readiness, refresh }: {
   const observations = readiness.readiness?.components;
   const connection = view.recordsMode ? recordsConnection(view) : undefined;
   const profile = view.recordsMode ? view.profile : undefined;
+  const { simulatedProximity } = localSearchPaths(profile);
   const unavailable = activeModeUnavailable
     ? observations?.filter(({ status }) => status === "Unavailable").map(({ component }) => component) ?? []
     : summary.unavailable;
@@ -110,7 +112,7 @@ function DeviceReadiness({ view, readiness, refresh }: {
         </li>;
       })}
       <li>
-        <span>{connection?.kind === "simulation" ? "Simulated proximity" : "Proximity sensor"}</span>
+        <span>{simulatedProximity ? "Simulated proximity" : "Proximity sensor"}</span>
         <span data-observation={snapshot?.proximity.state}>{snapshot?.proximity.state ?? "Unavailable"} · Advisory</span>
       </li>
     </ul>}

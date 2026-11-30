@@ -21,6 +21,7 @@ from .ble_link import (
     request_throughput_optimized,
 )
 from .motion import COMMAND_FAILURES, Direction
+from .simulation import ProximitySample
 
 if TYPE_CHECKING:
     from bleak import BleakClient
@@ -37,9 +38,63 @@ WRITE_TIMEOUT = 1.0
 RECONNECT_DELAY = 0.5
 POLL_INTERVAL = 0.05
 RX_BUFFER_LIMIT = 1024
+PROXIMITY_LINE_LIMIT = 64
+PROXIMITY_MAX_DISTANCE_MM = 6000
 
 _MAC_COLON = re.compile(r"(?:^|[-_\\])([0-9a-f]{2}(?:[:-][0-9a-f]{2}){5})(?:$|\\)", re.IGNORECASE)
 _MAC_PLAIN = re.compile(r"(?:^|DEV_)([0-9a-f]{12})(?:$|\\)", re.IGNORECASE)
+_PROX_VALUE = re.compile(rb"^D:(\d{1,4})$")
+_PROX_ERR = re.compile(rb"^D:ERR$")
+
+
+def parse_proximity_line(line: bytes) -> tuple[bool, int | None]:
+    """Parse one ASCII BLE proximity line, returning (recognized, distance_mm)."""
+    text = line.strip()
+    if not text:
+        return (False, None)
+    if _PROX_ERR.fullmatch(text):
+        return (True, None)
+    if match := _PROX_VALUE.fullmatch(text):
+        value = int(match.group(1))
+        return (True, value if 1 <= value <= PROXIMITY_MAX_DISTANCE_MM else None)
+    return (False, None)
+
+
+class _BoundedLineBuffer:
+    """Split newline-delimited chunks while dropping oversized unterminated noise."""
+
+    def __init__(self, limit: int = PROXIMITY_LINE_LIMIT) -> None:
+        self._limit = limit
+        self._buffer = bytearray()
+        self._discarding = False
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._discarding = False
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        lines: list[bytes] = []
+        while chunk:
+            newline = chunk.find(b"\n")
+            if self._discarding:
+                if newline < 0:
+                    return lines
+                chunk = chunk[newline + 1:]
+                self._discarding = False
+                continue
+            if newline < 0:
+                if len(self._buffer) + len(chunk) > self._limit:
+                    self._buffer.clear()
+                    self._discarding = True
+                else:
+                    self._buffer.extend(chunk)
+                return lines
+            line = bytes(self._buffer) + chunk[:newline]
+            self._buffer.clear()
+            chunk = chunk[newline + 1:]
+            if len(line) <= self._limit:
+                lines.append(line)
+        return lines
 
 
 def normalize_ble_address(raw: str) -> str | None:
@@ -82,6 +137,7 @@ async def resolve_ble_address(address: str | None, name: str) -> str | None:
 class TerminalTransport(Protocol):
     def write(self, data: bytes) -> None: ...
     def poll(self) -> bool: ...
+    def read(self) -> bytes: ...
 
 
 OpenTerminalTransport = Callable[[], AbstractContextManager[TerminalTransport]]
@@ -94,6 +150,7 @@ class BleTerminalTransport:
         self._write_timeout = write_timeout
         self._characteristic: BleakGATTCharacteristic | None = None
         self._use_response = True
+        self._rx_lock = Lock()
         self._received: deque[int] = deque(maxlen=RX_BUFFER_LIMIT)
 
     async def connect(self) -> None:
@@ -109,7 +166,16 @@ class BleTerminalTransport:
         self._characteristic = endpoint
 
     def _notification(self, _: "BleakGATTCharacteristic", chunk: bytearray) -> None:
-        self._received.extend(chunk)
+        with self._rx_lock:
+            self._received.extend(chunk)
+
+    def read(self) -> bytes:
+        with self._rx_lock:
+            if not self._received:
+                return b""
+            data = bytes(self._received)
+            self._received.clear()
+            return data
 
     def poll(self) -> bool:
         self._runner.run(asyncio.sleep(0))
@@ -194,6 +260,12 @@ class BleTerminalCommandLink:
         self._output: Direction | None = None
         self._next_write = 0.0
         self._latched_fault: str | None = None
+        self._proximity_lock = Lock()
+        self._proximity: deque[ProximitySample | None] = deque(maxlen=8)
+        self._proximity_epoch = 0
+        self._proximity_sequence = 0
+        self._source_epoch = ""
+        self._rx_lines = _BoundedLineBuffer()
 
     def start(self) -> None:
         self._worker.start()
@@ -257,7 +329,31 @@ class BleTerminalCommandLink:
             self._next_write = 0.0
             self._wake.set()
 
+    def _note_proximity(self, sample: ProximitySample | None) -> None:
+        with self._proximity_lock:
+            if len(self._proximity) == self._proximity.maxlen:
+                self._proximity.clear()
+                self._proximity.append(None)
+            self._proximity.append(sample)
+
+    def take_proximity(self) -> tuple[ProximitySample | None, ...]:
+        with self._proximity_lock:
+            samples = tuple(self._proximity)
+            self._proximity.clear()
+            return samples
+
+    def _drain_proximity(self, transport: TerminalTransport) -> None:
+        for line in self._rx_lines.feed(transport.read()):
+            recognized, distance_mm = parse_proximity_line(line)
+            if recognized:
+                self._proximity_sequence += 1
+                self._note_proximity(
+                    ProximitySample(self._source_epoch, self._proximity_sequence, self._clock(), distance_mm),
+                )
+
     def _disconnect(self) -> None:
+        self._rx_lines.reset()
+        self._note_proximity(None)
         with self._lock:
             if self._active or self._output is not None:
                 self._latched_fault = "CommandUnavailable"
@@ -269,6 +365,10 @@ class BleTerminalCommandLink:
             self._next_write = 0.0
 
     def _serve(self, transport: TerminalTransport) -> None:
+        self._rx_lines.reset()
+        self._proximity_epoch += 1
+        self._source_epoch = f"ble-terminal-{self._proximity_epoch}"
+        self._proximity_sequence = 0
         transport.write(STOP_BYTE)
         with self._lock:
             self._connected = True
@@ -277,6 +377,7 @@ class BleTerminalCommandLink:
         while not self._closed.is_set():
             if not transport.poll():
                 raise OSError("The BLE serial terminal link disconnected")
+            self._drain_proximity(transport)
             with self._lock:
                 stop = self._stop_requested
                 if stop:

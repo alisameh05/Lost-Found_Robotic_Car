@@ -1,5 +1,7 @@
 import asyncio
-from contextlib import contextmanager
+import json
+from contextlib import contextmanager, nullcontext
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -10,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from backend.app import realtime
 from backend.app.ble_link import CHARACTERISTIC, SERVICE
 from backend.app.ble_terminal_link import (
     DIRECTION_BYTES,
@@ -17,13 +20,18 @@ from backend.app.ble_terminal_link import (
     BleTerminalCommandLink,
     BleTerminalTransport,
     normalize_ble_address,
+    parse_proximity_line,
 )
 from backend.app.config import Config
+from backend.app.controller import Controller
 from backend.app.gestures import Pose
 from backend.app.main import create_app
 from backend.tests.device_documents import device_documents, write_device_documents
-from backend.tests.test_realtime import auth, validate, wait_for
+from backend.tests.test_controller import SERIAL, device, fresh_reports
+from backend.tests.test_realtime import acquire_body, auth, heartbeat, validate, wait_for
 from backend.tests.test_records import BASE, ORIGIN, wait_for_health
+from backend.tests.test_registration import submit
+from backend.tests.vision_stub import controlled_worker
 
 API = "/api/v1"
 
@@ -33,6 +41,7 @@ class FakeTerminalTransport:
         self.writes: list[bytes] = []
         self.connected = True
         self.wrote = Event()
+        self._rx = bytearray()
 
     def write(self, data: bytes) -> None:
         if not self.connected:
@@ -42,6 +51,16 @@ class FakeTerminalTransport:
 
     def poll(self) -> bool:
         return self.connected
+
+    def push_rx(self, data: bytes) -> None:
+        self._rx.extend(data)
+
+    def read(self) -> bytes:
+        if not self._rx:
+            return b""
+        data = bytes(self._rx)
+        self._rx.clear()
+        return data
 
 
 def wait_until(predicate, timeout: float = 2.0) -> None:
@@ -65,7 +84,33 @@ def test_normalize_ble_address(raw: str, expected: str | None) -> None:
     assert normalize_ble_address(raw) == expected
 
 
-def test_ble_terminal_transport_writes_ascii_and_detects_disconnect() -> None:
+@pytest.mark.parametrize("line, expected", [
+    (b"D:1", (True, 1)),
+    (b"D:245", (True, 245)),
+    (b"D:6000", (True, 6000)),
+    (b"D:150\r", (True, 150)),
+    (b"  D:300 \r", (True, 300)),
+    (b"D:0", (True, None)),
+    (b"D:6001", (True, None)),
+    (b"D:ERR", (True, None)),
+    (b"D:ERR\r", (True, None)),
+    (b"F", (False, None)),
+    (b"B", (False, None)),
+    (b"L", (False, None)),
+    (b"R", (False, None)),
+    (b"S", (False, None)),
+    (b"FFFF", (False, None)),
+    (b"", (False, None)),
+    (b"   \r", (False, None)),
+    (b"D:12345", (False, None)),
+    (b"D:abc", (False, None)),
+    (b"\xff\xfe", (False, None)),
+])
+def test_parse_proximity_line(line: bytes, expected: tuple[bool, int | None]) -> None:
+    assert parse_proximity_line(line) == expected
+
+
+def test_ble_terminal_transport_writes_ascii_reads_notifications_and_detects_disconnect() -> None:
     bleak = pytest.importorskip("bleak.exc")
     client = Mock(connect=AsyncMock(), start_notify=AsyncMock(), write_gatt_char=AsyncMock())
     characteristic = client.services.get_service.return_value.get_characteristic.return_value
@@ -78,6 +123,12 @@ def test_ble_terminal_transport_writes_ascii_and_detects_disconnect() -> None:
         client.services.get_service.assert_called_once_with(SERVICE)
         client.services.get_service.return_value.get_characteristic.assert_called_once_with(CHARACTERISTIC)
         assert transport.poll() is True
+        assert transport.read() == b""
+
+        transport._notification(characteristic, bytearray(b"F\nD:15"))
+        transport._notification(characteristic, bytearray(b"0\n"))
+        assert transport.read() == b"F\nD:150\n"
+        assert transport.read() == b""
 
         transport.write(b"F")
         client.write_gatt_char.assert_awaited_once_with(characteristic, b"F", response=True)
@@ -126,6 +177,58 @@ def test_ble_terminal_link_sends_stop_directions_revoke_and_handles_disconnect()
     assert transport.writes[-1] == STOP_BYTE
 
 
+def test_ble_terminal_link_parses_proximity_chunks_and_emits_none_on_disconnect() -> None:
+    transport = FakeTerminalTransport()
+    now = 10.0
+
+    @contextmanager
+    def open_transport():
+        if not transport.connected:
+            raise OSError("Unavailable")
+        yield transport
+
+    link = BleTerminalCommandLink(open_transport, clock=lambda: now, renew_interval=0.02)
+    collected = []
+    link.start()
+    try:
+        wait_until(lambda: link.probe() and transport.writes == [STOP_BYTE])
+        # Split BLE chunks, ignored command echoes, oversized unterminated noise, and D:ERR.
+        transport.push_rx(b"F\nD:15")
+        Event().wait(0.08)
+        assert link.take_proximity() == ()
+
+        transport.push_rx(b"0\nB\n" + b"X" * 80 + b"more_noise\nD:ERR\nD:350\r\n")
+        wait_until(lambda: (collected.extend(link.take_proximity()) or len(collected) >= 3))
+        assert [(sample.sequence, sample.distance_mm) for sample in collected if sample is not None] == [
+            (1, 150),
+            (2, None),
+            (3, 350),
+        ]
+        first_epoch = collected[0].source_epoch
+        assert all(sample.source_epoch == first_epoch for sample in collected if sample is not None)
+
+        # Disconnect resets partial buffer and enqueues None.
+        transport.push_rx(b"D:2")
+        Event().wait(0.08)
+        transport.connected = False
+        collected.clear()
+        wait_until(lambda: (collected.extend(link.take_proximity()) or None in collected))
+        assert collected == [None]
+
+        # Reconnect starts a new source_epoch and sequence=1, without leaking pre-disconnect partial bytes.
+        collected.clear()
+        transport.connected = True
+        wait_until(lambda: link.probe())
+        transport.push_rx(b"D:400\n")
+        wait_until(lambda: (collected.extend(link.take_proximity()) or len(collected) >= 1))
+        assert len(collected) == 1 and collected[0] is not None
+        assert collected[0].source_epoch != first_epoch
+        assert collected[0].sequence == 1
+        assert collected[0].distance_mm == 400
+    finally:
+        link.close()
+
+
 def component(view: dict, name: str) -> dict:
     return next(row for row in view["readiness"]["components"] if row["component"] == name)
 
@@ -139,7 +242,10 @@ def authorized_client(config: Config, **app_kwargs: object):
         yield client, boot, headers
 
 
-def test_ble_terminal_app_exposes_profile_and_live_command_readiness(tmp_path: Path) -> None:
+def test_ble_terminal_app_exposes_profile_and_live_command_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [])
     transport = FakeTerminalTransport()
 
     @contextmanager
@@ -274,3 +380,144 @@ def test_device_mode_without_configured_webcam_never_auto_selects(
         assert component(snapshot, "Webcam")["status"] == "Unavailable"
         assert component(snapshot, "Webcam")["cause_codes"] == ["NOT_READY"]
         assert enumerated is False
+
+
+def test_ble_terminal_live_proximity_advisory_transitions_and_preserves_command_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTerminalTransport()
+
+    @contextmanager
+    def open_transport():
+        if not transport.connected:
+            raise OSError("Unavailable")
+        yield transport
+
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [])
+    devices = [device(1)]
+    controller = Controller(SERIAL, 0.18, lambda: nullcontext(lambda: fresh_reports(devices)))
+    monkeypatch.setattr(realtime, "VisionProcess", partial(realtime.VisionProcess, target=controlled_worker))
+    assets = tmp_path / "assets"
+    assets.mkdir()
+
+    config = Config(tmp_path, backend_mode="ble_terminal", yoloe_assets=assets, controller_serial=SERIAL)
+    with authorized_client(config, ble_terminal_transport=open_transport, controller=controller) as (client, boot, headers):
+        submit(client, headers)
+        wait_for(client, "/health", headers, lambda data: (
+            component(data, "Command")["status"] == "Ready"
+            and component(data, "Controller")["status"] == "Ready"
+            and component(data, "AI")["status"] == "Ready"
+            and component(data, "RobotVideo")["status"] == "Ready"
+        ))
+
+        def ticket(channel: str) -> list[str]:
+            resp = client.post(
+                API + "/websocket-tickets",
+                headers=headers,
+                json={"client_id": boot["client_id"], "channel": channel},
+            )
+            assert resp.status_code == 200
+            return ["laf.v1", "laf.ticket." + resp.json()["ticket"]]
+
+        ws_base = BASE.replace("http://", "ws://") + API
+        with (
+            client.websocket_connect(ws_base + "/events", headers=dict(ORIGIN), subprotocols=ticket("events")) as events,
+            client.websocket_connect(ws_base + "/video/robot", headers=dict(ORIGIN), subprotocols=ticket("robot-video")) as video,
+        ):
+            initial = events.receive_json()
+            assert initial["type"] == "snapshot"
+            lease = client.post(API + "/control-lease", headers=headers, json=acquire_body(boot)).json()
+            assert "client_lease_id" in lease
+            raw_frame = video.receive_bytes()
+            header_len = int.from_bytes(raw_frame[:4], "big")
+            metadata = json.loads(raw_frame[4:4 + header_len])
+            hb_seq = 1
+            events.send_json(heartbeat(boot, lease, hb_seq, metadata))
+            ready_snap = wait_for(client, "/snapshot", headers, lambda s: s["readiness"]["can_start"]["Controller"] is True)
+            assert ready_snap["readiness"]["can_start"]["Controller"] is True
+
+            # D:150 -> Warning, warning_latched=True, distance_mm=150, proximity_warning_changed emitted.
+            transport.push_rx(b"\nD:150\n")
+            warn_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Warning")
+            assert warn_snap["proximity"]["distance_mm"] == 150
+            assert warn_snap["proximity"]["warning_latched"] is True
+            assert warn_snap["readiness"]["can_start"]["Controller"] is True
+            warning_event = None
+            for _ in range(20):
+                msg = events.receive_json()
+                if msg["type"] == "proximity_warning_changed" and msg["payload"]["proximity"]["state"] == "Warning":
+                    warning_event = msg
+                    break
+            assert warning_event is not None
+            validate("EventEnvelope", warning_event)
+            assert warning_event["payload"]["proximity"]["distance_mm"] == 150
+            assert warning_event["payload"]["proximity"]["warning_latched"] is True
+
+            # D:ERR -> Unknown, distance_mm=None, warning_latched=True, Command & can_start unaffected.
+            hb_seq += 1
+            events.send_json(heartbeat(boot, lease, hb_seq, metadata))
+            transport.push_rx(b"D:ERR\n")
+            err_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Unknown")
+            assert err_snap["proximity"]["distance_mm"] is None
+            assert err_snap["proximity"]["warning_latched"] is True
+            assert component(err_snap, "Command")["status"] == "Ready"
+            assert err_snap["readiness"]["can_start"]["Controller"] is True
+            assert err_snap["readiness"]["can_resume"] is False
+
+            # Two D:350 samples keep Warning / warning_latched=True.
+            transport.push_rx(b"D:350\nD:350\n")
+            two_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["distance_mm"] == 350)
+            assert two_snap["proximity"]["state"] == "Warning"
+            assert two_snap["proximity"]["warning_latched"] is True
+
+            # 3rd consecutive D:350 transitions to Clear, warning_latched=False, distance_mm=350.
+            transport.push_rx(b"D:350\n")
+            clear_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Clear")
+            assert clear_snap["proximity"]["warning_latched"] is False
+            assert clear_snap["proximity"]["distance_mm"] == 350
+            assert component(clear_snap, "Command")["status"] == "Ready"
+
+            # Freshness timeout (> 1000 ms deadline) drops to Unknown without disturbing Command readiness.
+            transport.push_rx(b"D:150\n")
+            wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Warning")
+            sleep(1.1)
+            stale_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Unknown")
+            assert stale_snap["proximity"]["distance_mm"] is None
+            assert stale_snap["proximity"]["warning_latched"] is True
+            assert component(stale_snap, "Command")["status"] == "Ready"
+
+            # BLE disconnect sets proximity to Unknown (preserving warning_latched).
+            transport.push_rx(b"D:350\nD:350\nD:350\n")
+            wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Clear")
+            transport.push_rx(b"D:150\n")
+            wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Warning")
+            transport.connected = False
+            disc_snap = wait_for(client, "/snapshot", headers, lambda s: s["proximity"]["state"] == "Unknown")
+            assert disc_snap["proximity"]["warning_latched"] is True
+            assert disc_snap["proximity"]["distance_mm"] is None
+
+
+def test_ble_terminal_proximity_failure_never_blocks_motor_commands() -> None:
+    transport = FakeTerminalTransport()
+
+    @contextmanager
+    def open_transport():
+        yield transport
+
+    link = BleTerminalCommandLink(open_transport, renew_interval=0.02)
+    link.start()
+    try:
+        wait_until(lambda: link.probe() and transport.writes == [STOP_BYTE])
+        transport.push_rx(b"D:ERR\nD:0\nD:6001\n")
+        wait_until(lambda: len(link.take_proximity()) >= 3)
+        for direction, expected in DIRECTION_BYTES.items():
+            before = len(transport.writes)
+            assert link.pulse(1, direction, monotonic() + 1.0) is None
+            wait_until(lambda: len(transport.writes) > before and link.output == direction)
+            assert transport.writes[-1] == expected
+        before = len(transport.writes)
+        link.revoke(1, "InputReleased")
+        wait_until(lambda: len(transport.writes) > before and transport.writes[-1] == STOP_BYTE)
+        assert link.probe() is True
+    finally:
+        link.close()

@@ -129,6 +129,7 @@ export function ProximityAdvisory({ reading, simulated }: { reading?: Proximity;
         {state === "Warning" && <p>{source} reported a nearby obstacle.</p>}
         {state === "Unknown" && <p>{simulated ? "No valid current simulated reading." : "No valid current reading. Check sensor availability."}</p>}
         {!state && <p>Proximity feedback is unavailable.</p>}
+        {reading?.distance_mm != null && <p>Distance {reading.distance_mm} mm</p>}
         {state === "Unknown" && reading?.warning_latched && <p>The previous warning remains active until a valid clear reading.</p>}
       </Panel>
       <p className={styles.muted}>Proximity feedback is for the operator’s awareness only.</p>
