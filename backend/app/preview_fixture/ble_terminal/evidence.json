@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "kind": "Fixture",
+  "robot_video": "Selected local JPEG or built-in fixture frame sampled with new monotonic acquisition IDs",
+  "commands": "Unqualified Serial Bluetooth Terminal ASCII commands (F/B/L/R/S) over Windows HC-05 BLE GATT FFE0/FFE1; does not establish SM-2 qualification",
+  "proximity": "Unavailable in Serial Bluetooth Terminal mode",
+  "matching": "Pinned local YOLOE when LAF_YOLOE_ASSETS is configured",
+  "webcam": "Selected DirectShow camera and local MediaPipe CPU when LAF_WEBCAM_DEVICE_PATH is configured",
+  "controller": "Selected USB DualShock 4 when LAF_CONTROLLER_SERIAL is configured"
+}

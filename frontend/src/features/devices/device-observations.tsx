@@ -40,11 +40,25 @@ export function observedDevicePath(component: ComponentName, profile?: FrontendP
   const path = paths[component];
   if (profile?.evidence_kind !== "Fixture") return path;
   const sources = localSearchPaths(profile);
+  if (component === "Command" && sources.bleTerminal) {
+    return {
+      ...path,
+      label: "HC-05 BLE serial terminal",
+      check: "Check that the paired HC-05 BLE module (FFE0/FFE1) is powered on and reachable in Windows Bluetooth.",
+    };
+  }
   if (component === "Webcam" && sources.localGestures) {
     return { ...path, check: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation." };
   }
   if (component === "Controller" && sources.localController) {
     return { ...path, check: "Connect the configured DualShock 4 by USB and check that Windows recognizes it." };
+  }
+  if (component === "RobotVideo" && sources.bleTerminal) {
+    return {
+      ...path,
+      label: "Recorded robot video",
+      check: "Check that the configured robot recording is valid and readable, or restart with the default fixture frame.",
+    };
   }
   if (component === "RobotVideo" && sources.integrated) {
     return { ...path, label: "Recorded robot video", check: "Check that the configured robot recording is valid and readable, then restart the disarmed backend." };

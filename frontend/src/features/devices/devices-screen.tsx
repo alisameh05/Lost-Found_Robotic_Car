@@ -78,7 +78,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
   const view = useRuntimeView();
   const profile = view.recordsMode ? view.profile : undefined;
   const connection = view.recordsMode ? recordsConnection(view) : undefined;
-  const { integrated, localMatching, localGestures, localController } = localSearchPaths(profile);
+  const { integrated, bleTerminal, localMatching, localGestures, localController } = localSearchPaths(profile);
   const runtimeState = useRuntime();
   const refresh = useRefreshRuntime();
   const { context, checking } = useEligibleSearchSetup(setup);
@@ -90,7 +90,9 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
 
   return (
     <div className={layout.page}>
-      <PageHeader title="Devices" description={integrated
+      <PageHeader title="Devices" description={bleTerminal
+        ? "Serial Bluetooth Terminal (HC-05 BLE) · Unqualified direct F/B/L/R/S commands"
+        : integrated
         ? "Offline YOLOE and local input devices · Recorded robot video and simulated commands"
         : localGestures
         ? "Local webcam gestures · Simulated robot video, commands, matching and controller"

@@ -4,7 +4,8 @@ import asyncio
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
 from .device_startup import WINDOWS_BLE_ID, CommandInterface
 from .uno_wire import DISCARD_PARTIAL, MAX_FRAME, REQUEST_FRAME, WireVersionError
@@ -19,6 +20,29 @@ CONNECT_TIMEOUT = 12.0
 NOTIFY_TIMEOUT = 4.0
 DISCONNECT_TIMEOUT = 4.0
 RECEIVE_LIMIT = 2 * MAX_FRAME  # One outstanding reply may arrive before a STOP acknowledgment.
+
+
+def request_throughput_optimized(client: Any) -> Any:
+    """Best-effort Windows BLE throughput-optimized connection parameters (15 ms interval, 0 latency)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        bluetooth = import_module("winrt.windows.devices.bluetooth")
+        backend = getattr(client, "_backend", None)
+        requester = getattr(backend, "_requester", None)
+        if requester is None:
+            return None
+        return requester.request_preferred_connection_parameters(
+            bluetooth.BluetoothLEPreferredConnectionParameters.throughput_optimized,
+        )
+    except Exception:
+        return None
+
+
+def close_throughput_request(handle: Any) -> None:
+    if handle is not None:
+        with suppress(Exception):
+            handle.close()
 
 
 class BleTransport:
@@ -101,15 +125,34 @@ def open_selected_ble(selection: CommandInterface, write_timeout: float) -> Iter
     address = ":".join(digits[index:index + 2] for index in range(0, 12, 2))
     # Use the configured Windows address directly. A connected peripheral may cease advertising.
     device = BLEDevice(address, None, None)
-    client = BleakClient(device, services=[SERVICE], winrt={"address_type": address_type, "use_cached_services": True})
 
     with asyncio.Runner() as runner:
-        transport = BleTransport(runner, client, write_timeout)
+        client: BleakClient | None = None
+        throughput_handle: Any = None
         try:
-            runner.run(transport.connect())
+            for cached, services in ((True, [SERVICE]), (False, None)):
+                candidate = BleakClient(
+                    device,
+                    services=services,
+                    winrt={"address_type": address_type, "use_cached_services": cached},
+                )
+                transport = BleTransport(runner, candidate, write_timeout)
+                try:
+                    runner.run(transport.connect())
+                    client = candidate
+                    throughput_handle = request_throughput_optimized(client)
+                    break
+                except BleakError:
+                    with suppress(OSError, BleakError):
+                        runner.run(asyncio.wait_for(candidate.disconnect(), DISCONNECT_TIMEOUT))
+                    if not cached:
+                        raise
+            assert client is not None
             yield transport
         except BleakError as error:
             raise OSError("The selected BLE command link is unavailable") from error
         finally:
-            with suppress(OSError, BleakError):
-                runner.run(asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT))
+            close_throughput_request(throughput_handle)
+            if client is not None:
+                with suppress(OSError, BleakError):
+                    runner.run(asyncio.wait_for(client.disconnect(), DISCONNECT_TIMEOUT))

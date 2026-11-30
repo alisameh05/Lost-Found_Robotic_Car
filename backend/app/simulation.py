@@ -28,6 +28,7 @@ Source = Literal["robot", "webcam"]
 LOCAL_GESTURES_PROFILE_NAME = "local-gestures-v1"
 LOCAL_CONTROLLER_PROFILE_NAME = "local-controller-v1"
 PHASE_06_PROFILE_NAME = "phase-06-v1"
+BLE_TERMINAL_PROFILE_NAME = "ble-terminal-v1"
 SOURCES: tuple[Source, ...] = ("robot", "webcam")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 PROXIMITY_BOUNDS = frozenset({
@@ -351,10 +352,15 @@ def load_simulation(selection: str | None, recorded_robot_jpeg: Path | None = No
     if selection is None:
         return None
     local_profiles = (LOCAL_VISION_PROFILE_NAME, LOCAL_GESTURES_PROFILE_NAME, LOCAL_CONTROLLER_PROFILE_NAME)
-    if selection not in (PROFILE_NAME, REVIEW_PROFILE_NAME, PHASE_06_PROFILE_NAME, *local_profiles):
+    if selection not in (PROFILE_NAME, REVIEW_PROFILE_NAME, PHASE_06_PROFILE_NAME, BLE_TERMINAL_PROFILE_NAME, *local_profiles):
         raise IncompatibleProfile("The qualification profile is incompatible.")
-    integrated = selection == PHASE_06_PROFILE_NAME
-    folder = FIXTURES / "phase06" if integrated else FIXTURES
+    integrated = selection in (PHASE_06_PROFILE_NAME, BLE_TERMINAL_PROFILE_NAME)
+    if selection == BLE_TERMINAL_PROFILE_NAME:
+        folder = FIXTURES / "ble_terminal"
+    elif selection == PHASE_06_PROFILE_NAME:
+        folder = FIXTURES / "phase06"
+    else:
+        folder = FIXTURES
     manifests = tuple((folder / name).read_text(encoding="utf-8").encode("utf-8")
                       for name in ("evidence.json", "interfaces.json"))
     evidence, interfaces = manifests
@@ -374,20 +380,23 @@ def load_simulation(selection: str | None, recorded_robot_jpeg: Path | None = No
             document["input_sample_deadline_ms"] = 240
     profile = QualificationProfile.validate(document, evidence, interfaces)
     if integrated:
-        if profile.values["profile_id"] != PHASE_06_PROFILE_NAME:
-            raise IncompatibleProfile("The Phase 06 profile ID is incompatible.")
+        if profile.values["profile_id"] != selection:
+            raise IncompatibleProfile("The integrated fixture profile ID is incompatible.")
         if not isinstance(device_protocol, dict):
-            raise ValueError("The Phase 06 device interface manifest is invalid.")
+            raise ValueError("The integrated device interface manifest is invalid.")
         if type(device_protocol.get("version")) is not int or device_protocol["version"] != 1:
-            raise IncompatibleProfile("The Phase 06 device interface version is incompatible.")
+            raise IncompatibleProfile("The integrated device interface version is incompatible.")
         controller_deadline = device_protocol.get("controller_sample_deadline_ms")
         if type(controller_deadline) is not int or not 0 < controller_deadline <= profile.bound("input_sample_deadline_ms"):
-            raise ValueError("The Phase 06 controller deadline is invalid.")
+            raise ValueError("The integrated controller deadline is invalid.")
         robot = None
-        if recorded_robot_jpeg is not None:
+        robot_path = recorded_robot_jpeg if recorded_robot_jpeg is not None else (
+            FIXTURES / "robot.jpg" if selection == BLE_TERMINAL_PROFILE_NAME else None
+        )
+        if robot_path is not None:
             try:
                 limit = profile.bound("max_frame_bytes") - profile.bound("max_header_bytes") - 4
-                with recorded_robot_jpeg.open("rb") as stream:
+                with robot_path.open("rb") as stream:
                     jpeg = stream.read(limit + 1)
                 if len(jpeg) <= limit:
                     robot = read_sample(jpeg, profile)
