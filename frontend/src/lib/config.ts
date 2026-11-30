@@ -20,6 +20,7 @@ export function localSearchPaths(profile?: FrontendProfile) {
     localController,
     simulatedGestures: !!profileId && !localGestures,
     simulatedController: !!profileId && !localController,
+    simulatedProximity: !!profileId && !bleTerminal,
   };
 }
 

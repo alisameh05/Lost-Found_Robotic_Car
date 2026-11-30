@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { RuntimeProvider, useRuntime } from "@/features/runtime";
-import type { Object as ObjectRecord, Session, SessionPage } from "@/generated/api-v1";
+import type { Component, FrontendProfile, Object as ObjectRecord, Session, SessionPage, Snapshot } from "@/generated/api-v1";
 import type { ApplicationTransport, Endpoint, HttpRequest, ReadResult } from "@/lib/transport";
 import { DashboardScreen } from "./index";
 
@@ -110,4 +110,90 @@ test("uses current reported grace and revalidates an expired grace owner on wake
   fireEvent.focus(window);
   await waitFor(() => expect(within(objects).queryByRole("link", { name: /Object grace/ })).toBeNull());
   expect(within(searches).queryByRole("link", { name: /Object grace/ })).toBeNull();
+});
+
+test.each([
+  ["ble-terminal-v1", "Proximity sensor", "Simulated proximity"],
+  ["fixture-review-v1", "Simulated proximity", "Proximity sensor"],
+] as const)("displays %s proximity label on Dashboard for %s", async (profileId, expectedLabel, unexpectedLabel) => {
+  const profile: FrontendProfile = {
+    profile_id: profileId,
+    protocol_version: 1,
+    evidence_kind: "Fixture",
+    max_header_bytes: 2048,
+    max_frame_bytes: 131072,
+    max_frame_width: 640,
+    max_frame_height: 480,
+    max_frame_pixels: 307200,
+    max_event_message_bytes: 262144,
+    max_client_message_bytes: 4096,
+    heartbeat_interval_ms: 100,
+    heartbeat_deadline_ms: 350,
+    display_deadline_ms: 600,
+    capture_age_limit_ms: 750,
+  };
+  const ready = (component: Component["component"]): Component => ({ component, status: "Ready", cause_codes: [] });
+  const components: Snapshot["readiness"]["components"] = [
+    ready("Backend"), ready("Storage"), ready("Command"), ready("RobotVideo"), ready("DisplayedRobotVideo"),
+    ready("Webcam"), ready("Controller"), ready("AI"), ready("Workspace"), ready("QualificationProfile"),
+  ];
+  const readiness: Snapshot["readiness"] = {
+    components,
+    can_resume: false,
+    can_start: { Gestures: false, Controller: false },
+  };
+  const health = {
+    backend_boot_id: "boot",
+    process_status: "Healthy" as const,
+    initialization: "Ready" as const,
+    storage_integrity: "Healthy" as const,
+    active_session_state: null,
+    operational_state: "Idle" as const,
+    readiness,
+  };
+  const snapshot: Snapshot = {
+    protocol_version: 1,
+    backend_boot_id: "boot",
+    event_seq: 1,
+    qualification_profile_id: profile.profile_id,
+    qualification_profile: profile,
+    active_session: null,
+    active_object: null,
+    runtime: { effective_session_state: null, motion_permission: "Disarmed", control_generation: 1, persistence_pending: false },
+    readiness,
+    failures: [],
+    pending_candidate: null,
+    operations: [],
+    lease: { state: "Unowned", owner_client_id: null, control_generation: 1, can_acquire: true },
+    proximity: { state: "Warning", warning_latched: true, distance_mm: 150, sample_seq: 1, source_epoch: "ble-terminal-1", observed_at_ms: serverTime },
+    retention: {
+      settings: { retention_days: 7, revision: 1, updated_at_ms: serverTime },
+      deletion: { status: "Complete", remaining_objects: 0, remaining_files: 0, error_code: null },
+      active_object_expires_at_ms: null,
+      active_object_grace: false,
+    },
+  };
+  const get = vi.fn(async (route: Endpoint) => (route === "GET /health" ? ok(health) : unavailable));
+  const request = vi.fn(async (route: Endpoint) => {
+    if (route === "GET /health") return ok(health);
+    if (route === "GET /objects") return ok({ items: [], next_cursor: null });
+    return unavailable;
+  });
+  const adapter: ApplicationTransport = {
+    bootstrap: async () => ok({
+      backend_boot_id: "boot", client_id: "client", capability: "capability", server_time_ms: serverTime, qualification_profile: profile,
+    }),
+    get: get as unknown as ApplicationTransport["get"],
+    request: request as unknown as ApplicationTransport["request"],
+    snapshot: async () => ok(snapshot),
+    connectEvents: vi.fn(() => ({ kind: "unavailable" as const })),
+    connectFrames: vi.fn(() => ({ kind: "unavailable" as const })),
+    emergency: vi.fn(async () => unavailable),
+    media: vi.fn(async () => unavailable),
+    dispose: () => {},
+  };
+  render(<RuntimeProvider recordsMode openTransport={async () => ({ transport: adapter })}><DashboardScreen /></RuntimeProvider>);
+  const observations = await screen.findByRole("list", { name: "Device observations" });
+  expect(within(observations).getByText(expectedLabel)).toBeTruthy();
+  expect(within(observations).queryByText(unexpectedLabel)).toBeNull();
 });

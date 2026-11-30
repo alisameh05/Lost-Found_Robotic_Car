@@ -51,7 +51,7 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
   const router = useRouter();
   const { snapshot, health, workspace, profile, recordsMode } = view;
   const backendProfile = recordsMode ? profile : undefined;
-  const { integrated, localMatching, localGestures, localController, simulatedGestures, simulatedController } = localSearchPaths(backendProfile);
+  const { integrated, localMatching, localGestures, localController, simulatedGestures, simulatedController, simulatedProximity } = localSearchPaths(backendProfile);
   const simulatedInput = { Gestures: simulatedGestures, Controller: simulatedController };
   const deviceMode = profile?.evidence_kind === "Device";
   const showPreview = !recordsMode || (!!profile && object.status === "Lost" && !object.retention_grace && referenceDisplayed === true);
@@ -179,7 +179,7 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
                   <span className={status === "Ready" && !inactive ? styles.success : styles.muted}>{status}{!inactive && observation?.cause_codes.includes("PROTOCOL_UNSUPPORTED") && " · Unsupported protocol"}</span>
                 </li>;
               })}
-              <li><span>{backendProfile?.evidence_kind === "Fixture" ? "Simulated proximity" : "Proximity sensor"}</span><span className={styles.muted}>Advisory</span>
+              <li><span>{simulatedProximity ? "Simulated proximity" : "Proximity sensor"}</span><span className={styles.muted}>Advisory</span>
                 <span>{snapshot?.proximity.state ?? "Unknown"}{snapshot?.proximity.state === "Unknown" && snapshot.proximity.warning_latched
                   ? " · Previous warning active" : ""}</span></li>
             </ul>

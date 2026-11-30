@@ -11,13 +11,14 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 from uuid import uuid4
 
 from fastapi import Request, WebSocket
 from PIL import Image
 from starlette.websockets import WebSocketDisconnect
 
+from .ble_terminal_link import BleTerminalCommandLink
 from .camera_link import CameraFault, CameraLink
 from .candidate import CandidateCapture, evidence_box
 from .config import Config
@@ -196,6 +197,10 @@ class Connection:
         return None
 
 
+class ProximitySource(Protocol):
+    def take_proximity(self) -> tuple[ProximitySample | None, ...]: ...
+
+
 class Realtime:
     def __init__(
         self, simulation: Simulation | None, unavailable_code: str, boot: str,
@@ -271,7 +276,7 @@ class Realtime:
         self.on_candidate: Callable[[CandidateCapture], None] | None = None
         self._motion = None
         self._proximity = None
-        self._proximity_link = None
+        self._proximity_link: ProximitySource | None = None
         self._published_proximity: Projection | None = None
         self._fixture_sink = None
         self._published_permission = "Disarmed"
@@ -288,6 +293,9 @@ class Realtime:
             sink = simulation.command_sink or self._fixture_sink
             assert sink is not None
             self._motion = Motion(sink, simulation.profile)
+            if isinstance(sink, BleTerminalCommandLink):
+                self._proximity = ProximityAdvisory(simulation.profile, minimum=1)
+                self._proximity_link = sink
             command = sink if isinstance(sink, SerialCommandLink) else None
         elif command and device and device.profile:
             self._motion = Motion(command, device.profile)
