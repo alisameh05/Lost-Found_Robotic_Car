@@ -25,6 +25,8 @@ from backend.app.webcam import (
     WebcamFrame,
     encode_preview,
     open_hand_landmarker,
+    open_windows_camera,
+    resolve_default_windows_camera,
 )
 from backend.tests.test_gestures import hand
 from backend.tests.test_realtime import (
@@ -389,3 +391,49 @@ def test_pinned_landmarker_and_preview_on_recorded_images(monkeypatch: pytest.Mo
     assert preview.size == (640, 480)
     assert preview.getpixel((540, 100))[2] > 230 and preview.getpixel((100, 100))[2] < 15
     assert np.array_equal(raw, copy)
+
+
+def test_resolve_default_windows_camera_prefers_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    devices = [
+        (0, "Integrated Webcam", r"\\?\usb#integrated"),
+        (1, "USB Camera", r"\\?\usb#external"),
+    ]
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: devices)
+    assert resolve_default_windows_camera(r"\\?\usb#explicit") == r"\\?\usb#explicit"
+
+
+def test_resolve_default_windows_camera_selects_single_or_unique_integrated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "backend.app.webcam.directshow_devices",
+        lambda: [(0, "Broken", ""), (1, "USB Camera", r"\\?\usb#only")],
+    )
+    assert resolve_default_windows_camera(None) == r"\\?\usb#only"
+    assert resolve_default_windows_camera("") == r"\\?\usb#only"
+
+    monkeypatch.setattr(
+        "backend.app.webcam.directshow_devices",
+        lambda: [
+            (0, "OBS Virtual Camera", r"\\?\obs"),
+            (1, "HP TrueVision INTEGRATED HD", r"\\?\usb#integrated"),
+        ],
+    )
+    assert resolve_default_windows_camera(None) == r"\\?\usb#integrated"
+
+
+@pytest.mark.parametrize("devices", [
+    [],
+    [(0, "No Path", "")],
+    [(0, "USB Camera A", r"\\?\usb#a"), (1, "USB Camera B", r"\\?\usb#b")],
+    [(0, "Integrated Cam 1", r"\\?\usb#i1"), (1, "Integrated Cam 2", r"\\?\usb#i2")],
+])
+def test_resolve_default_windows_camera_fails_closed_when_absent_or_ambiguous(
+    monkeypatch: pytest.MonkeyPatch, devices: list[tuple[int, str, str]],
+) -> None:
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: devices)
+    resolved = resolve_default_windows_camera(None)
+    assert resolved is None
+    with pytest.raises(OSError):
+        with open_windows_camera(resolved):
+            pass

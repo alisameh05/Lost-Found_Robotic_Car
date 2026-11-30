@@ -2,7 +2,7 @@
   "profile_id": "ble-terminal-v1",
   "protocol_version": 1,
   "evidence_kind": "Fixture",
-  "evidence_manifest_sha256": "024255568e0ee5b533a3427df1951d7b30c1fd359e19dab03562b719b60dff8d",
+  "evidence_manifest_sha256": "cbc1cb1c13b52178622b7cade2464f46e002905d3a051ed19c36ac323c793538",
   "device_protocol_manifest_sha256": "eaa0e1c47f484e29b01b81de626c9aa3fa80ebd1a8430d601a748b5acffe1153",
   "max_header_bytes": 2048,
   "max_frame_bytes": 131072,
