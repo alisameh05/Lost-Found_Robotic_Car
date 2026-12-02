@@ -138,7 +138,13 @@ def wait_for_startup(
                 if profile is None or profile["status"] != "Ready":
                     print("Device qualification is unavailable. Records are available with motion disarmed.")
             elif config.backend_mode == "ble_terminal":
-                print("Serial Bluetooth Terminal mode active (unqualified HC-05 BLE commands).")
+                if config.robot_camera_url:
+                    print(
+                        "Serial Bluetooth Terminal mode active "
+                        f"(unqualified HC-05 BLE commands + live ESP32-CAM HTTP video: {config.robot_camera_url})."
+                    )
+                else:
+                    print("Serial Bluetooth Terminal mode active (unqualified HC-05 BLE commands).")
             print("Open Devices to inspect readiness. Press Enter to shut down.")
             return
         stop.wait(0.2)
@@ -162,11 +168,13 @@ def finish_process(process: subprocess.Popen[bytes], service: str, grace: float)
         return False
 
 
-def launch(*, open_browser: bool, bluetooth_terminal: bool = False) -> int:
+def launch(*, open_browser: bool, bluetooth_terminal: bool = False, robot_camera_url: str | None = None) -> int:
     if bluetooth_terminal:
         os.environ["LAF_BACKEND_MODE"] = "ble_terminal"
     else:
         os.environ.setdefault("LAF_BACKEND_MODE", "device")
+    if robot_camera_url is not None:
+        os.environ["LAF_ROBOT_CAMERA_URL"] = robot_camera_url
     for name in ("LAF_YOLOE_ASSETS", "LAF_GESTURE_ASSETS"):
         os.environ.setdefault(name, str(ROOT / ".local-runtime/assets"))
     config = Config.from_environment()
@@ -235,12 +243,20 @@ def main() -> int:
         "--bluetooth-terminal", action="store_true",
         help="Run opt-in Serial Bluetooth Terminal mode (unqualified HC-05 BLE F/B/L/R/S commands).",
     )
+    parser.add_argument(
+        "--robot-camera-url", default=None,
+        help="Optional local ESP32-CAM HTTP/MJPEG URL for ble_terminal mode (e.g. http://192.168.1.50:81/stream).",
+    )
     args = parser.parse_args()
     if sys.platform != "win32" or sys.version_info[:2] != (3, 11):
         print("Use the installed Windows Python 3.11 application runtime.", file=sys.stderr)
         return 1
     try:
-        return launch(open_browser=not args.no_browser, bluetooth_terminal=args.bluetooth_terminal)
+        return launch(
+            open_browser=not args.no_browser,
+            bluetooth_terminal=args.bluetooth_terminal,
+            robot_camera_url=args.robot_camera_url,
+        )
     except (LaunchError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

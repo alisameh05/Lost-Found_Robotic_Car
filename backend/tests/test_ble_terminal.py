@@ -1,12 +1,14 @@
 import asyncio
 import json
+import socket
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -521,3 +523,204 @@ def test_ble_terminal_proximity_failure_never_blocks_motor_commands() -> None:
         assert link.probe() is True
     finally:
         link.close()
+
+
+class LoopbackMjpegServer:
+    def __init__(self, jpeg: bytes) -> None:
+        self.jpeg = jpeg
+        self.online = False
+        self.connections = 0
+        self._stop = Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self._sock.settimeout(0.05)
+        self.port = self._sock.getsockname()[1]
+        self._thread = Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            self.connections += 1
+            Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(0.2)
+            try:
+                conn.recv(2048)
+            except OSError:
+                return
+            if not self.online:
+                return
+            boundary = "123456789000000000000987654321"
+            head = (
+                f"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary={boundary}\r\n"
+                "Transfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n"
+            ).encode("ascii")
+            try:
+                conn.sendall(head)
+                while not self._stop.is_set() and self.online:
+                    for payload in (
+                        f"\r\n--{boundary}\r\n".encode("ascii"),
+                        f"Content-Type: image/jpeg\r\nContent-Length: {len(self.jpeg)}\r\n\r\n".encode("ascii"),
+                        self.jpeg,
+                    ):
+                        conn.sendall(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
+                    sleep(0.04)
+            except OSError:
+                return
+
+    def close(self) -> None:
+        self._stop.set()
+        self._sock.close()
+        self._thread.join(timeout=1.0)
+
+
+def test_ble_terminal_live_http_camera_lifecycle_and_device_mode_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTerminalTransport()
+
+    @contextmanager
+    def open_transport():
+        yield transport
+
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [])
+    devices = [device(1)]
+    controller = Controller(SERIAL, 0.18, lambda: nullcontext(lambda: fresh_reports(devices)))
+    monkeypatch.setattr(realtime, "VisionProcess", partial(realtime.VisionProcess, target=controlled_worker))
+    assets = tmp_path / "assets"
+    assets.mkdir()
+
+    out = BytesIO()
+    Image.new("RGB", (320, 240), (15, 80, 160)).save(out, "JPEG")
+    live_jpeg = out.getvalue()
+
+    server = LoopbackMjpegServer(live_jpeg)
+    camera_url = f"http://127.0.0.1:{server.port}/stream"
+    try:
+        # 1. Offline camera stays Unavailable without falling back to robot.jpg.
+        cam_root = tmp_path / "ble_cam"
+        cam_root.mkdir()
+        config = Config(
+            cam_root, backend_mode="ble_terminal", yoloe_assets=assets,
+            controller_serial=SERIAL, robot_camera_url=camera_url,
+        )
+        with authorized_client(config, ble_terminal_transport=open_transport, controller=controller) as (client, boot, headers):
+            assert boot["qualification_profile"]["profile_id"] == "ble-terminal-camera-v1"
+            assert boot["qualification_profile"]["evidence_kind"] == "Fixture"
+            assert boot["qualification_profile"]["display_deadline_ms"] == 1200
+            assert boot["qualification_profile"]["capture_age_limit_ms"] == 1500
+            saved = submit(client, headers)
+            assert saved.status_code == 201, saved.json()
+            obj = saved.json()["result"]["object"]
+
+            initial_health = client.get(API + "/health", headers=headers).json()
+            assert component(initial_health, "RobotVideo")["status"] == "Unavailable"
+            assert component(initial_health, "RobotVideo")["cause_codes"] == ["NOT_READY"]
+
+            # 2. Bring camera online -> RobotVideo Ready and /video/robot delivers live JPEG.
+            server.online = True
+            wait_for(client, "/health", headers, lambda data: (
+                component(data, "RobotVideo")["status"] == "Ready"
+                and component(data, "Command")["status"] == "Ready"
+                and component(data, "Controller")["status"] == "Ready"
+                and component(data, "AI")["status"] == "Ready"
+            ))
+
+            def ticket(channel: str) -> list[str]:
+                resp = client.post(
+                    API + "/websocket-tickets",
+                    headers=headers,
+                    json={"client_id": boot["client_id"], "channel": channel},
+                )
+                assert resp.status_code == 200
+                return ["laf.v1", "laf.ticket." + resp.json()["ticket"]]
+
+            ws_base = BASE.replace("http://", "ws://") + API
+            with (
+                client.websocket_connect(ws_base + "/events", headers=dict(ORIGIN), subprotocols=ticket("events")) as events,
+                client.websocket_connect(ws_base + "/video/robot", headers=dict(ORIGIN), subprotocols=ticket("robot-video")) as video,
+            ):
+                assert events.receive_json()["type"] == "snapshot"
+                lease = client.post(API + "/control-lease", headers=headers, json=acquire_body(boot)).json()
+                raw_frame = video.receive_bytes()
+                header_len = int.from_bytes(raw_frame[:4], "big")
+                metadata = json.loads(raw_frame[4:4 + header_len])
+                frame_jpeg = raw_frame[4 + header_len:]
+                assert frame_jpeg == live_jpeg
+                first_epoch = metadata["stream_epoch"]
+
+                events.send_json(heartbeat(boot, lease, 1, metadata))
+                wait_for(client, "/snapshot", headers, lambda s: s["readiness"]["can_start"]["Controller"] is True)
+                started = client.post(
+                    API + "/sessions",
+                    headers=headers,
+                    json={
+                        "action_id": str(uuid4()),
+                        "expected_revision": obj["revision"],
+                        "client_id": boot["client_id"],
+                        "client_lease_id": lease["client_lease_id"],
+                        "object_id": obj["id"],
+                        "control_mode": "Controller",
+                    },
+                )
+                assert started.status_code in (200, 201), started.json()
+                session = started.json()["result"]["session"]
+                searching_snap = wait_for(client, "/snapshot", headers, lambda s: s["active_session"] is not None)
+                gen = searching_snap["runtime"]["control_generation"]
+                raw_frame_active = video.receive_bytes()
+                hlen_active = int.from_bytes(raw_frame_active[:4], "big")
+                meta_active = json.loads(raw_frame_active[4:4 + hlen_active])
+                events.send_json(heartbeat(boot, lease, 2, meta_active, session_id=session["id"], control_generation=gen))
+                wait_for(client, "/snapshot", headers, lambda s: component(s, "DisplayedRobotVideo")["status"] == "Ready")
+
+                # 3. Disconnect camera -> RobotVideoUnavailable revokes active motion and pauses search.
+                server.online = False
+                dropped_snap = wait_for(client, "/snapshot", headers, lambda s: (
+                    component(s, "RobotVideo")["status"] == "Unavailable"
+                    and any(f["cause"] == "RobotVideoUnavailable" for f in s["failures"])
+                ))
+                assert dropped_snap["runtime"]["effective_session_state"] == "Paused"
+                assert dropped_snap["runtime"]["motion_permission"] == "Disarmed"
+                assert transport.writes[-1] == STOP_BYTE
+
+            # 4. Reconnect camera -> RobotVideo becomes Ready again with a rotated stream_epoch.
+            server.online = True
+            wait_for(client, "/health", headers, lambda data: component(data, "RobotVideo")["status"] == "Ready")
+            with (
+                client.websocket_connect(ws_base + "/events", headers=dict(ORIGIN), subprotocols=ticket("events")) as _events2,
+                client.websocket_connect(ws_base + "/video/robot", headers=dict(ORIGIN), subprotocols=ticket("robot-video")) as video2,
+            ):
+                raw_frame2 = video2.receive_bytes()
+                header_len2 = int.from_bytes(raw_frame2[:4], "big")
+                metadata2 = json.loads(raw_frame2[4:4 + header_len2])
+                assert metadata2["stream_epoch"] != first_epoch
+                assert raw_frame2[4 + header_len2:] == live_jpeg
+
+        # 5. Unset LAF_ROBOT_CAMERA_URL preserves ble-terminal-v1 behavior.
+        plain_root = tmp_path / "ble_plain"
+        plain_root.mkdir()
+        with authorized_client(Config(plain_root, backend_mode="ble_terminal"), ble_terminal_transport=open_transport) as (client, boot, _headers):
+            assert boot["qualification_profile"]["profile_id"] == "ble-terminal-v1"
+
+        # 6. device mode ignores LAF_ROBOT_CAMERA_URL completely.
+        before_connections = server.connections
+        device_root = tmp_path / "device_mode"
+        device_root.mkdir()
+        profile, interfaces, evidence, artifact = device_documents()
+        write_device_documents(device_root, profile, interfaces, evidence, artifact)
+        with authorized_client(Config(device_root, backend_mode="device", robot_camera_url=camera_url)) as (client, boot, headers):
+            assert boot["qualification_profile"]["profile_id"] != "ble-terminal-camera-v1"
+            dev_health = client.get(API + "/health", headers=headers).json()
+            assert component(dev_health, "RobotVideo")["status"] == "Unavailable"
+        assert server.connections == before_connections
+    finally:
+        server.close()

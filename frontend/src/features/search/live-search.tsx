@@ -156,7 +156,7 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
   if (!session || !object) return null;
   const mode = session.control_mode;
   const gestures = mode === "Gestures";
-  const { integrated, localMatching, localGestures, localController } = localSearchPaths(profile);
+  const { integrated, bleTerminal, bleTerminalCamera, localMatching, localGestures, localController } = localSearchPaths(profile);
   const deviceMode = profile?.evidence_kind === "Device";
   const usesLocalGestures = deviceMode || localGestures;
   const usesLocalController = deviceMode || localController;
@@ -226,7 +226,11 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
   }
 
   return <div className={styles.page}>
-    <PageHeader title="Live Search Workspace" description={integrated
+    <PageHeader title="Live Search Workspace" description={bleTerminalCamera
+      ? `${gestures ? "Local webcam gestures" : "Selected USB DualShock 4"} · Live ESP32-CAM video and HC-05 BLE commands (unqualified) · ${permission}`
+      : bleTerminal
+      ? `${gestures ? "Local webcam gestures" : "Selected USB DualShock 4"} · Recorded robot video and HC-05 BLE commands (unqualified) · ${permission}`
+      : integrated
       ? `${gestures ? "Local webcam gestures" : "Selected USB DualShock 4"} · Recorded robot video and simulated commands`
       : localGestures
       ? `${gestures ? "Local webcam gestures" : "Simulated controller"} · Simulated robot video and commands`
@@ -300,7 +304,7 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
           </Panel>
           <Panel className={styles.camera} aria-labelledby="robot-title">
             <header><h2 id="robot-title"><Video aria-hidden="true" />Robot camera</h2>
-              <StatusBadge tone={robotLive ? "success" : "warning"}>{robotLive ? deviceMode ? "Live" : "Live sample" : "Not live"}</StatusBadge></header>
+              <StatusBadge tone={robotLive ? "success" : "warning"}>{robotLive ? (deviceMode || bleTerminalCamera ? "Live" : "Live sample") : "Not live"}</StatusBadge></header>
             <div ref={robot} className={styles.surface} />
             <p>{matchingLabel} · {snapshot.pending_candidate ? "Candidate awaiting review" : "No candidate awaiting review"}</p>
           </Panel>
@@ -320,7 +324,7 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
           <h2>Connections</h2>
           <dl className={styles.connections}>
             {(["Command", "RobotVideo", "DisplayedRobotVideo", "Workspace", gestures ? "Webcam" : "Controller", "AI", "Storage"] as const).map((key) =>
-              <div key={key}><dt>{observedDevicePath(key).label}</dt><dd>{readiness.components.find(({ component }) => component === key)?.status ?? "Unknown"}</dd></div>)}
+              <div key={key}><dt>{observedDevicePath(key, profile).label}</dt><dd>{readiness.components.find(({ component }) => component === key)?.status ?? "Unknown"}</dd></div>)}
           </dl>
           <ProximityAdvisory proximity={snapshot.proximity} />
         </section>

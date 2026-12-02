@@ -16,6 +16,7 @@ from .config import Config
 from .control import LeaseFailure, LeaseRejected, Revocation, parse_lease
 from .controller import Controller, open_windows_controller
 from .device_startup import CommandInterface, DeviceProbe, RobotPath, load_device_startup
+from .esp32_http_camera import Esp32HttpCameraLink, parse_robot_camera_url
 from .http import (
     API_PREFIX,
     CLIENT_ROUTES,
@@ -44,6 +45,7 @@ from .runtime import PageError, RecordsRuntime
 from .search_input import parse_emergency, parse_search
 from .serial_link import OpenTransport, SerialCommandLink, Transport, open_selected
 from .simulation import (
+    BLE_TERMINAL_CAMERA_PROFILE_NAME,
     BLE_TERMINAL_PROFILE_NAME,
     LOCAL_CONTROLLER_PROFILE_NAME,
     LOCAL_GESTURES_PROFILE_NAME,
@@ -119,6 +121,7 @@ def create_app(
     controller: Controller | None = None, device_probes: Mapping[RobotPath, DeviceProbe] | None = None,
     command_transport: OpenTransport | None = None, camera_exchange: Exchange | None = None,
     capability: str | None = None, ble_terminal_transport: OpenTerminalTransport | None = None,
+    robot_camera: Esp32HttpCameraLink | None = None,
 ) -> FastAPI:
     unavailable_code = "NOT_READY"
     device = None
@@ -129,7 +132,15 @@ def create_app(
         device = load_device_startup(config.data_root, device_probes or {})
         unavailable_code = device.profile_cause
     elif simulation is None:
-        selection = BLE_TERMINAL_PROFILE_NAME if ble_terminal else config.simulation_profile
+        selection: str | None
+        if ble_terminal:
+            selection = (
+                BLE_TERMINAL_CAMERA_PROFILE_NAME
+                if (config.robot_camera_url is not None or robot_camera is not None)
+                else BLE_TERMINAL_PROFILE_NAME
+            )
+        else:
+            selection = config.simulation_profile
         try:
             simulation = load_simulation(selection, config.recorded_robot_jpeg)
         except IncompatibleProfile:
@@ -228,6 +239,14 @@ def create_app(
                 )
                 link = CameraLink(profile, camera.build_id, exchange, runtime.storage.monotonic)
                 tasks += (asyncio.create_task(realtime.maintain_camera(link)),)
+            elif ble_terminal and profile and (config.robot_camera_url is not None or robot_camera is not None):
+                http_camera = robot_camera or Esp32HttpCameraLink(
+                    profile,
+                    parse_robot_camera_url(config.robot_camera_url or ""),
+                    runtime.storage.monotonic,
+                    runtime.storage.clock,
+                )
+                tasks += (asyncio.create_task(realtime.maintain_http_camera(http_camera)),)
             if command:
                 command.start()
             if realtime.local_vision:

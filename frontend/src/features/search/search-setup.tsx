@@ -51,9 +51,13 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
   const router = useRouter();
   const { snapshot, health, workspace, profile, recordsMode } = view;
   const backendProfile = recordsMode ? profile : undefined;
-  const { integrated, localMatching, localGestures, localController, simulatedGestures, simulatedController, simulatedProximity } = localSearchPaths(backendProfile);
+  const {
+    integrated, bleTerminal, bleTerminalCamera, localMatching, localGestures,
+    localController, simulatedGestures, simulatedController, simulatedProximity,
+  } = localSearchPaths(backendProfile);
   const simulatedInput = { Gestures: simulatedGestures, Controller: simulatedController };
   const deviceMode = profile?.evidence_kind === "Device";
+  const liveRobotCamera = deviceMode || bleTerminalCamera;
   const showPreview = !recordsMode || (!!profile && object.status === "Lost" && !object.retention_grace && referenceDisplayed === true);
   const canvas = useRef<HTMLDivElement>(null);
   const requestedStart = useRef(false);
@@ -81,7 +85,7 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
   }, [eligible, busy, accepted, runtime, workspace?.controlling, workspace?.acquiring]);
 
   const readiness = view.failedRead ? health?.readiness : snapshot?.readiness ?? health?.readiness;
-  const previewLive = !!workspace?.previewLive && (!deviceMode || readiness?.components.some(
+  const previewLive = !!workspace?.previewLive && (!liveRobotCamera || readiness?.components.some(
     ({ component, status }) => component === "RobotVideo" && status === "Ready"));
   const required = describeDeviceReadiness(readiness, mode);
   const blockedPaths = [...required.shared, ...(required.selected ? [required.selected] : [])]
@@ -110,7 +114,7 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
   if (!notice && localController && blockedPaths.some(({ component }) => component === "Controller")) {
     notice = observedDevicePath("Controller", backendProfile).check;
   }
-  if (!notice && integrated && blockedPaths.some(({ component }) => component === "RobotVideo")) {
+  if (!notice && (integrated || bleTerminalCamera) && blockedPaths.some(({ component }) => component === "RobotVideo")) {
     notice = observedDevicePath("RobotVideo", backendProfile).check;
   }
   if (!notice && blockedPaths.length) {
@@ -129,11 +133,15 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
         </Panel>
         {showPreview && <Panel className={styles.card} aria-labelledby="robot-preview-title">
           <div className={styles.row}>
-            <h2 id="robot-preview-title">{recordsMode && !deviceMode ? "Simulated robot preview" : "Robot preview"}</h2>
+            <h2 id="robot-preview-title">{recordsMode && !liveRobotCamera ? "Simulated robot preview" : "Robot preview"}</h2>
             <StatusBadge tone={previewLive ? "success" : "warning"}>{previewLive ? "Live preview" : "Not live"}</StatusBadge>
           </div>
           <div ref={canvas} className={styles.preview} />
-          <p className={styles.muted}>{integrated ? "Offline YOLOE · Recorded robot video and simulated commands"
+          <p className={styles.muted}>{bleTerminalCamera
+            ? "HC-05 BLE commands · Live ESP32-CAM HTTP video (unqualified)"
+            : bleTerminal
+            ? "HC-05 BLE commands · Recorded robot video (unqualified)"
+            : integrated ? "Offline YOLOE · Recorded robot video and simulated commands"
             : localGestures ? "Local webcam gestures · Simulated robot video, commands and matching"
             : localController ? "Selected USB DualShock 4 · Simulated robot video, commands, matching and gestures"
             : localMatching ? "Offline YOLOE · Simulated robot video, commands and input"
@@ -190,7 +198,11 @@ function Setup({ object, initialMode }: { object: ObjectRecord; initialMode: Con
     </div>
     <footer className={styles.footer}>
       <div role="status" className={styles.feedback}>
-        {ready ? <Notice tone="success" title="Ready to start">{recordsMode && !deviceMode
+        {ready ? <Notice tone="success" title="Ready to start">{deviceMode
+          ? "Required paths are ready and the robot preview is live."
+          : bleTerminal
+          ? "Required paths are ready and the displayed robot frame is confirmed. HC-05 BLE commands are active (unqualified)."
+          : recordsMode
           ? "Required paths are ready and the displayed robot frame is confirmed. Commands are simulated."
           : "Required paths are ready and the robot preview is live."}</Notice>
           : notice ? <Notice tone="warning" title="Start blocked">{notice}</Notice>

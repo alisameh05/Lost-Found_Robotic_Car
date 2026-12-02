@@ -29,6 +29,7 @@ LOCAL_GESTURES_PROFILE_NAME = "local-gestures-v1"
 LOCAL_CONTROLLER_PROFILE_NAME = "local-controller-v1"
 PHASE_06_PROFILE_NAME = "phase-06-v1"
 BLE_TERMINAL_PROFILE_NAME = "ble-terminal-v1"
+BLE_TERMINAL_CAMERA_PROFILE_NAME = "ble-terminal-camera-v1"
 SOURCES: tuple[Source, ...] = ("robot", "webcam")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 PROXIMITY_BOUNDS = frozenset({
@@ -352,10 +353,15 @@ def load_simulation(selection: str | None, recorded_robot_jpeg: Path | None = No
     if selection is None:
         return None
     local_profiles = (LOCAL_VISION_PROFILE_NAME, LOCAL_GESTURES_PROFILE_NAME, LOCAL_CONTROLLER_PROFILE_NAME)
-    if selection not in (PROFILE_NAME, REVIEW_PROFILE_NAME, PHASE_06_PROFILE_NAME, BLE_TERMINAL_PROFILE_NAME, *local_profiles):
+    if selection not in (
+        PROFILE_NAME, REVIEW_PROFILE_NAME, PHASE_06_PROFILE_NAME,
+        BLE_TERMINAL_PROFILE_NAME, BLE_TERMINAL_CAMERA_PROFILE_NAME, *local_profiles,
+    ):
         raise IncompatibleProfile("The qualification profile is incompatible.")
-    integrated = selection in (PHASE_06_PROFILE_NAME, BLE_TERMINAL_PROFILE_NAME)
-    if selection == BLE_TERMINAL_PROFILE_NAME:
+    integrated = selection in (PHASE_06_PROFILE_NAME, BLE_TERMINAL_PROFILE_NAME, BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    if selection == BLE_TERMINAL_CAMERA_PROFILE_NAME:
+        folder = FIXTURES / "ble_terminal_camera"
+    elif selection == BLE_TERMINAL_PROFILE_NAME:
         folder = FIXTURES / "ble_terminal"
     elif selection == PHASE_06_PROFILE_NAME:
         folder = FIXTURES / "phase06"
@@ -390,8 +396,10 @@ def load_simulation(selection: str | None, recorded_robot_jpeg: Path | None = No
         if type(controller_deadline) is not int or not 0 < controller_deadline <= profile.bound("input_sample_deadline_ms"):
             raise ValueError("The integrated controller deadline is invalid.")
         robot = None
-        robot_path = recorded_robot_jpeg if recorded_robot_jpeg is not None else (
-            FIXTURES / "robot.jpg" if selection == BLE_TERMINAL_PROFILE_NAME else None
+        robot_path = None if selection == BLE_TERMINAL_CAMERA_PROFILE_NAME else (
+            recorded_robot_jpeg if recorded_robot_jpeg is not None else (
+                FIXTURES / "robot.jpg" if selection == BLE_TERMINAL_PROFILE_NAME else None
+            )
         )
         if robot_path is not None:
             try:
