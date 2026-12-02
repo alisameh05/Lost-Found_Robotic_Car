@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "kind": "Fixture",
+  "robot_video": "Live local HTTP/MJPEG ESP32-CAM frames ingested from LAF_ROBOT_CAMERA_URL with bounded timeouts and new monotonic acquisition IDs; does not establish SM-2 or SM-4 qualification",
+  "commands": "Unqualified Serial Bluetooth Terminal ASCII commands (F/B/L/R/S) over Windows HC-05 BLE GATT FFE0/FFE1; does not establish SM-2 qualification",
+  "proximity": "Unqualified HC-SR04 ultrasonic advisory telemetry (D12 trigger, D13 echo) framed as ASCII \\nD:<mm>\\n / \\nD:ERR\\n over Windows HC-05 BLE GATT FFE0/FFE1; strictly advisory and does not establish SM-2 qualification",
+  "matching": "Pinned local YOLOE when LAF_YOLOE_ASSETS is configured",
+  "webcam": "Auto-selected DirectShow camera (or explicit LAF_WEBCAM_DEVICE_PATH override) and local MediaPipe CPU",
+  "controller": "Selected USB DualShock 4 when LAF_CONTROLLER_SERIAL is configured"
+}

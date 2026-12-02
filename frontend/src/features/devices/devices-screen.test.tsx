@@ -124,4 +124,64 @@ test("pure simulation profiles preserve Simulated proximity labeling on Devices"
   render(<DevicesScreen />);
   expect(screen.getByRole("heading", { name: "Simulated proximity" })).toBeTruthy();
   expect(screen.getByText("No valid current simulated reading.")).toBeTruthy();
+  expect(screen.getByText("Simulated robot video")).toBeTruthy();
+});
+
+test("ble-terminal-camera-v1 shows ESP32-CAM robot camera and workspace-only readiness guidance on Devices", () => {
+  const profile = makeProfile("ble-terminal-camera-v1");
+  const snapshot = makeSnapshot(profile, {
+    state: "Clear",
+    warning_latched: false,
+    distance_mm: 450,
+    sample_seq: 3,
+    source_epoch: "ble-terminal-1",
+    observed_at_ms: time,
+  });
+  snapshot.readiness.components = [
+    ready("Backend"), ready("Storage"), ready("Command"), ready("RobotVideo"),
+    { component: "DisplayedRobotVideo", status: "Unavailable", cause_codes: ["NOT_READY"] },
+    ready("Webcam"), ready("Controller"), ready("AI"),
+    { component: "Workspace", status: "Unavailable", cause_codes: ["NOT_READY"] },
+    ready("QualificationProfile"),
+  ];
+  vi.mocked(useRuntimeView).mockReturnValue({
+    loading: false,
+    recordsMode: true,
+    connected: true,
+    profile,
+    health: {
+      backend_boot_id: "boot",
+      process_status: "Healthy",
+      initialization: "Ready",
+      storage_integrity: "Healthy",
+      active_session_state: null,
+      operational_state: "Idle",
+      readiness: snapshot.readiness,
+    },
+    snapshot,
+  });
+  vi.mocked(useRuntime).mockReturnValue(null);
+  vi.mocked(useRefreshRuntime).mockReturnValue(vi.fn());
+  vi.mocked(useEligibleSearchSetup).mockReturnValue({ context: undefined, checking: false });
+
+  render(<DevicesScreen />);
+  expect(screen.getByText(/Live ESP32-CAM HTTP video \(unqualified\)/)).toBeTruthy();
+  expect(screen.getByText("ESP32-CAM robot camera")).toBeTruthy();
+  expect(screen.getByText(/Hardware paths are Ready/)).toBeTruthy();
+  expect(screen.getByText(/workspace-scoped checks that turn Ready after opening Search Setup/)).toBeTruthy();
+});
+
+test("ble-terminal-v1 preserves Recorded robot video label on Devices", () => {
+  setupView(makeProfile("ble-terminal-v1"), {
+    state: "Unknown",
+    warning_latched: false,
+    distance_mm: null,
+    sample_seq: null,
+    source_epoch: null,
+    observed_at_ms: null,
+  });
+
+  render(<DevicesScreen />);
+  expect(screen.getByText(/Unqualified direct F\/B\/L\/R\/S commands/)).toBeTruthy();
+  expect(screen.getByText("Recorded robot video")).toBeTruthy();
 });

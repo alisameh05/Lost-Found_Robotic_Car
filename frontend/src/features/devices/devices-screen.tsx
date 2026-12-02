@@ -52,8 +52,12 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   const label = modeLabels[mode];
   if (summary.status === "Unavailable") {
     const first = summary.unavailable[0];
+    const workspaceOnly = summary.unavailable.every(
+      (component) => component === "DisplayedRobotVideo" || component === "Workspace",
+    );
     const detail = compact ? undefined : <>Check {summary.unavailable.map((component) => observedDevicePath(component, profile).label).join(", ")}.
-      {" "}{observedDevicePath(first, profile).check}</>;
+      {" "}{observedDevicePath(first, profile).check}{workspaceOnly
+        && " Hardware paths are Ready. Open Search Setup for a Lost object and acquire control to confirm workspace readiness."}</>;
     return <Notice title={`${label} requirements unavailable`} tone="danger">{detail}</Notice>;
   }
   if (summary.status === "Initializing") {
@@ -78,7 +82,7 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
   const view = useRuntimeView();
   const profile = view.recordsMode ? view.profile : undefined;
   const connection = view.recordsMode ? recordsConnection(view) : undefined;
-  const { integrated, bleTerminal, localMatching, localGestures, localController, simulatedProximity } = localSearchPaths(profile);
+  const { integrated, bleTerminal, bleTerminalCamera, localMatching, localGestures, localController, simulatedProximity } = localSearchPaths(profile);
   const runtimeState = useRuntime();
   const refresh = useRefreshRuntime();
   const { context, checking } = useEligibleSearchSetup(setup);
@@ -90,7 +94,9 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
 
   return (
     <div className={layout.page}>
-      <PageHeader title="Devices" description={bleTerminal
+      <PageHeader title="Devices" description={bleTerminalCamera
+        ? "Serial Bluetooth Terminal (HC-05 BLE) · Live ESP32-CAM HTTP video (unqualified)"
+        : bleTerminal
         ? "Serial Bluetooth Terminal (HC-05 BLE) · Unqualified direct F/B/L/R/S commands"
         : integrated
         ? "Offline YOLOE and local input devices · Recorded robot video and simulated commands"
@@ -168,6 +174,9 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
               <div>
                 <h3>Shared application prerequisites</h3>
                 <PathList observations={summary.shared.filter(({ component }) => !connectionAndMatchingComponents.has(component))} />
+                <p className={styles.muted}>
+                  Displayed robot video and Search workspace are workspace-scoped checks that turn Ready after opening Search Setup for a Lost object and acquiring control.
+                </p>
               </div>
             </div>
           </section>

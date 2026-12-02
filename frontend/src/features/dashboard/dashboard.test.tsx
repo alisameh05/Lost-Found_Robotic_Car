@@ -113,9 +113,10 @@ test("uses current reported grace and revalidates an expired grace owner on wake
 });
 
 test.each([
-  ["ble-terminal-v1", "Proximity sensor", "Simulated proximity"],
-  ["fixture-review-v1", "Simulated proximity", "Proximity sensor"],
-] as const)("displays %s proximity label on Dashboard for %s", async (profileId, expectedLabel, unexpectedLabel) => {
+  ["ble-terminal-v1", "Proximity sensor", "Simulated proximity", "Recorded robot video"],
+  ["ble-terminal-camera-v1", "Proximity sensor", "Simulated proximity", "ESP32-CAM robot camera"],
+  ["fixture-review-v1", "Simulated proximity", "Proximity sensor", "Simulated robot video"],
+] as const)("displays %s proximity and camera labels on Dashboard", async (profileId, expectedLabel, unexpectedLabel, expectedCameraLabel) => {
   const profile: FrontendProfile = {
     profile_id: profileId,
     protocol_version: 1,
@@ -195,5 +196,6 @@ test.each([
   render(<RuntimeProvider recordsMode openTransport={async () => ({ transport: adapter })}><DashboardScreen /></RuntimeProvider>);
   const observations = await screen.findByRole("list", { name: "Device observations" });
   expect(within(observations).getByText(expectedLabel)).toBeTruthy();
+  expect(within(observations).getByText(expectedCameraLabel)).toBeTruthy();
   expect(within(observations).queryByText(unexpectedLabel)).toBeNull();
 });

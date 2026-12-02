@@ -26,6 +26,7 @@ class Config:
     backend_mode: str | None = None
     ble_terminal_address: str | None = None
     ble_terminal_name: str = "HC-05"
+    robot_camera_url: str | None = None
 
     @property
     def host(self) -> str:
@@ -67,7 +68,12 @@ class Config:
         gesture_assets = os.environ.get("LAF_GESTURE_ASSETS")
         ble_address = (os.environ.get("LAF_BLE_ADDRESS") or "").strip() or None
         ble_name = (os.environ.get("LAF_BLE_NAME") or "HC-05").strip() or "HC-05"
+        raw_camera_url = (os.environ.get("LAF_ROBOT_CAMERA_URL") or "").strip() or None
+        if raw_camera_url is not None:
+            from .esp32_http_camera import parse_robot_camera_url
+
+            raw_camera_url = parse_robot_camera_url(raw_camera_url).url
         return cls(root, frontend, backend, os.environ.get("LAF_SIMULATION_PROFILE"),
                    Path(assets).absolute() if assets else None, Path(robot).absolute() if robot else None,
                    os.environ.get("LAF_WEBCAM_DEVICE_PATH"), Path(gesture_assets).absolute() if gesture_assets else None,
-                   os.environ.get("LAF_CONTROLLER_SERIAL"), mode, ble_address, ble_name)
+                   os.environ.get("LAF_CONTROLLER_SERIAL"), mode, ble_address, ble_name, raw_camera_url)

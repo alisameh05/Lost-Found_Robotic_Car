@@ -12,11 +12,19 @@ export const paths = {
   Storage: { label: "Managed storage", icon: Database, check: "Wait for storage reconciliation. If it fails, restore storage access and check readiness again." },
   Command: { label: "Robot command connection", icon: Bluetooth, check: "Check the selected HC-05 and Uno configuration, firmware and command protocol." },
   RobotVideo: { label: "Robot camera", icon: Video, check: "Check that the camera stream is reachable on protected local Wi-Fi. Verify the selected ESP32-CAM configuration and firmware." },
-  DisplayedRobotVideo: { label: "Displayed robot video", icon: Monitor, check: "In the search workspace, check that fresh robot frames are actually visible. A frozen picture cannot satisfy this requirement." },
+  DisplayedRobotVideo: {
+    label: "Displayed robot video",
+    icon: Monitor,
+    check: "Open Search Setup for a Lost object and acquire control to confirm fresh visible robot frames. This workspace-scoped check stays Unavailable until control is acquired and fresh frames draw.",
+  },
   Webcam: { label: "Laptop webcam", icon: Webcam, check: "Check Windows camera access and close other software using the laptop webcam." },
   Controller: { label: "PS4 DualShock 4", icon: Gamepad2, check: "Check the configured connection and confirm that Windows recognizes the selected controller. Release the D-pad while reconnecting." },
   AI: { label: "Local matching service", icon: ScanSearch, check: "Wait for the local matching service to initialize. If it remains unavailable, check the local service and model installation." },
-  Workspace: { label: "Search workspace", icon: PanelsTopLeft, check: "Return to the search workspace and keep it usable, visible and focused." },
+  Workspace: {
+    label: "Search workspace",
+    icon: PanelsTopLeft,
+    check: "Open Search Setup or Live Search and acquire control, keeping the workspace usable, visible and focused. This workspace-scoped check stays Unavailable until control is acquired.",
+  },
   QualificationProfile: { label: "Qualification profile", icon: ShieldCheck, check: "Check the qualification profile, evidence and interface manifests, then restart the disarmed backend." },
 } satisfies Record<ComponentName, { label: string; icon: typeof Server; check: string }>;
 
@@ -52,6 +60,13 @@ export function observedDevicePath(component: ComponentName, profile?: FrontendP
   }
   if (component === "Controller" && sources.localController) {
     return { ...path, check: "Connect the configured DualShock 4 by USB and check that Windows recognizes it." };
+  }
+  if (component === "RobotVideo" && sources.bleTerminalCamera) {
+    return {
+      ...path,
+      label: "ESP32-CAM robot camera",
+      check: "Check that the ESP32-CAM is powered on stable 5 V, connected to local Wi-Fi, and reachable at LAF_ROBOT_CAMERA_URL (/capture or :81/stream).",
+    };
   }
   if (component === "RobotVideo" && sources.bleTerminal) {
     return {

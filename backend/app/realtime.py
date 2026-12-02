@@ -43,6 +43,7 @@ from .control import (
 from .controller import POLL_SECONDS as CONTROLLER_POLL_SECONDS
 from .controller import Controller
 from .device_startup import DeviceStartup
+from .esp32_http_camera import Esp32HttpCameraLink, HttpCameraFault
 from .http import DOMAIN_ID, HEADER_LIMIT, HttpError, authorize_address, header, json_fields, read_json
 from .motion import FixtureCommandSink, InputSample, InputScope, LiveCommandSink, Motion
 from .registration_input import SAFE_INTEGER, canonical_json
@@ -285,6 +286,7 @@ class Realtime:
         self._command_cause: str | None = "NOT_READY"
         self._camera_cause = "NOT_READY"
         self._camera: CameraLink | None = None
+        self._http_camera: Esp32HttpCameraLink | None = None
         if simulation:
             self._proximity = ProximityAdvisory(simulation.profile)
             if simulation.command_sink is None:
@@ -557,7 +559,7 @@ class Realtime:
             self._evaluate_motion(now)
             robot = self._frames.get("robot")
             if robot and "robot" in self._live_sources and self.component_cause("RobotVideo") is not None:
-                if self._camera:
+                if self._camera or self._http_camera:
                     self._lose_camera(profile, "RobotVideoUnavailable")
                 else:
                     self._observe_source("robot", None, None, now, profile)
@@ -649,7 +651,7 @@ class Realtime:
                 self._publish("readiness_changed", None)
 
     def _can_acquire(self, client: str | None) -> bool:
-        preview = self._camera is not None and self.component_cause("RobotVideo") is None
+        preview = (self._camera is not None or self._http_camera is not None) and self.component_cause("RobotVideo") is None
         return bool(client and (self._motion or preview) and self.profile and not self._closed and self._generation < SAFE_INTEGER - 1
                     and (client, "events") in self._connections)
 
@@ -1208,6 +1210,19 @@ class Realtime:
             return None
         return frame
 
+    def _admit_robot_capture(self, capture: Capture, profile: QualificationProfile) -> bool:
+        now = self.monotonic()
+        frame = self._check_capture("robot", capture, self._frames.get("robot"), now,
+                                    profile, self._input_scope(), decoded=True)
+        if frame is None:
+            return False
+        was_live = "robot" in self._live_sources
+        self._camera_cause = "NOT_READY"
+        self._observe_source("robot", capture, frame, now, profile)
+        if not was_live:
+            self._publish_snapshot()
+        return True
+
     async def maintain_camera(self, camera: CameraLink) -> None:
         self._camera = camera
         profile = camera.profile
@@ -1217,22 +1232,36 @@ class Realtime:
                 if camera.sync_due() and await camera.synchronize():
                     self._lose_camera(profile, "CameraEpochChanged")
                 capture = await camera.capture()
-                now = self.monotonic()
-                frame = self._check_capture("robot", capture, self._frames.get("robot"), now,
-                                            profile, self._input_scope(), decoded=True)
-                if frame is None:
+                if not self._admit_robot_capture(capture, profile):
                     raise CameraFault("Camera frame expired before admission or exceeded the video envelope")
-                was_live = "robot" in self._live_sources
-                self._camera_cause = "NOT_READY"
-                self._observe_source("robot", capture, frame, now, profile)
-                if not was_live:
-                    self._publish_snapshot()
             except CameraFault as error:
                 if not error.discard:
                     LOGGER.debug("Camera acquisition unavailable: %s", error)
                     reason = "CameraEpochChanged" if error.epoch_changed else "RobotVideoUnavailable"
                     self._lose_camera(profile, reason, incompatible=error.incompatible)
                 await asyncio.sleep(retry)
+
+    async def maintain_http_camera(self, camera: Esp32HttpCameraLink) -> None:
+        self._http_camera = camera
+        profile = camera.profile
+        base_retry = min(CAPTURE_INTERVAL, profile.bound("capture_age_limit_ms") / 2000)
+        failures = 0
+        try:
+            while not self._closed:
+                try:
+                    capture = await camera.capture()
+                    if not self._admit_robot_capture(capture, profile):
+                        raise HttpCameraFault("Camera frame expired before admission or exceeded the video envelope")
+                    failures = 0
+                except HttpCameraFault as error:
+                    LOGGER.debug("HTTP camera acquisition unavailable: %s", error)
+                    await camera.reset()
+                    self._lose_camera(profile, "RobotVideoUnavailable", incompatible=error.incompatible)
+                    backoff = min(0.5, base_retry * (2 ** min(failures, 3)))
+                    failures += 1
+                    await asyncio.sleep(backoff)
+        finally:
+            await camera.close()
 
     def _lose_camera(self, profile: QualificationProfile, reason: str, *, incompatible: bool = False) -> None:
         cause = "PROTOCOL_UNSUPPORTED" if incompatible else "NOT_READY"
@@ -1262,7 +1291,7 @@ class Realtime:
                 now = self.monotonic()
                 self._expire_lease(now)
                 for source, capture in zip(SOURCES, (observation.robot, observation.webcam), strict=True):
-                    if source == "webcam" and self.webcam:
+                    if (source == "webcam" and self.webcam) or (source == "robot" and self._http_camera is not None):
                         continue
                     pending = decoding.get(source)
                     if capture is None:

@@ -64,3 +64,30 @@ test.each([
   expect(within(selectedInput).getByText(input, { exact: true })).toBeTruthy();
   expect(selectedInput.textContent).not.toMatch(/simulated/i);
 });
+
+test("shows live ESP32-CAM and HC-05 BLE labels for ble-terminal-camera-v1 on Live Search", () => {
+  const bleCamProfile: FrontendProfile = {
+    ...profile,
+    profile_id: "ble-terminal-camera-v1",
+    evidence_kind: "Fixture",
+  };
+  vi.mocked(useRuntimeView).mockReturnValue({
+    loading: false,
+    recordsMode: true,
+    profile: bleCamProfile,
+    snapshot: {
+      ...active,
+      qualification_profile_id: bleCamProfile.profile_id,
+      qualification_profile: bleCamProfile,
+    },
+    workspace: { eventsLive: true, previewLive: true, webcamLive: true, controlling: true, usable: true, acquiring: false },
+  });
+
+  render(<LiveSearchScreen sessionId="search" />);
+  expect(screen.getByText(/Live ESP32-CAM video and HC-05 BLE commands/)).toBeTruthy();
+  const robot = screen.getByRole("region", { name: "Robot camera" });
+  expect(within(robot).getByText("Live", { exact: true })).toBeTruthy();
+  const connections = screen.getByRole("region", { name: "Connections" });
+  expect(within(connections).getByText("ESP32-CAM robot camera")).toBeTruthy();
+  expect(connections.textContent).not.toMatch(/simulated/i);
+});

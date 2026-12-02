@@ -17,7 +17,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows launche
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def launch(data_parent: Path, release: Path = ROOT, **settings: str) -> subprocess.CompletedProcess[str]:
+def launch(
+    data_parent: Path, release: Path = ROOT, extra_args: list[str] | None = None, **settings: str,
+) -> subprocess.CompletedProcess[str]:
     env = {
         **{key: value for key, value in os.environ.items() if not key.startswith("LAF_")},
         "LOCALAPPDATA": str(data_parent), "LAF_PYTHON": sys.executable, **settings,
@@ -29,7 +31,7 @@ def launch(data_parent: Path, release: Path = ROOT, **settings: str) -> subproce
         try:
             return subprocess.run(
                 [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                 "-File", str(release / "launch.ps1"), "--no-browser"],
+                 "-File", str(release / "launch.ps1"), *(extra_args or []), "--no-browser"],
                 cwd=release, env=env, input="", capture_output=True, text=True, timeout=20,
             )
         except OSError as error:
@@ -125,3 +127,38 @@ def test_supervised_backend_can_start_its_native_worker_with_stdin_open(tmp_path
                 backend.wait(timeout=5)
         assert ai == {"component": "AI", "status": "Unavailable", "cause_codes": ["MEDIA_UNAVAILABLE"]}
         assert backend.returncode == 0
+
+
+def test_launcher_rejects_invalid_robot_camera_url_and_forwards_valid_flag(tmp_path: Path) -> None:
+    bad_scheme = launch(
+        tmp_path,
+        extra_args=["-BluetoothTerminal", "-RobotCameraUrl", "https://example.com/stream"],
+    )
+    assert bad_scheme.returncode != 0
+    assert "http://" in bad_scheme.stdout + bad_scheme.stderr
+    assert not (tmp_path / "LostAndFound").exists()
+
+    bad_public = launch(tmp_path, LAF_ROBOT_CAMERA_URL="http://8.8.8.8/stream")
+    assert bad_public.returncode != 0
+    assert "private RFC1918" in bad_public.stdout + bad_public.stderr
+    assert not (tmp_path / "LostAndFound").exists()
+
+    if not (ROOT / "frontend/.next/BUILD_ID").is_file():
+        pytest.skip("Build the production frontend to check launcher port diagnostics.")
+    with socket.socket() as listener, socket.socket() as spare:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        spare.bind(("127.0.0.1", 0))
+        occupied = listener.getsockname()[1]
+        free = spare.getsockname()[1]
+        spare.close()
+        forwarded = launch(
+            tmp_path,
+            extra_args=["-BluetoothTerminal", "-RobotCameraUrl", "http://192.168.1.50:81/stream"],
+            LAF_FRONTEND_PORT=str(occupied),
+            LAF_BACKEND_PORT=str(free),
+        )
+        assert forwarded.returncode != 0
+        assert f"Frontend cannot bind 127.0.0.1:{occupied}" in forwarded.stdout + forwarded.stderr
+        assert not (tmp_path / "LostAndFound").exists()

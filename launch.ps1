@@ -1,5 +1,6 @@
 param(
     [switch]$BluetoothTerminal,
+    [string]$RobotCameraUrl,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ForwardArgs
 )
@@ -17,6 +18,9 @@ $launcherPython = (Resolve-Path -LiteralPath $launcherPython).Path
 $launcherArgs = @()
 if ($BluetoothTerminal) {
     $launcherArgs += '--bluetooth-terminal'
+}
+if ($RobotCameraUrl) {
+    $launcherArgs += @('--robot-camera-url', $RobotCameraUrl)
 }
 if ($ForwardArgs) {
     $launcherArgs += $ForwardArgs
