@@ -34,7 +34,7 @@ from backend.app.controller import Controller
 from backend.app.gestures import Pose
 from backend.app.main import create_app
 from backend.tests.device_documents import device_documents, write_device_documents
-from backend.tests.test_controller import SERIAL, device, fresh_reports
+from backend.tests.test_controller import SERIAL, bt_device, device, fresh_reports
 from backend.tests.test_realtime import acquire_body, auth, heartbeat, validate, wait_for
 from backend.tests.test_records import BASE, ORIGIN, wait_for_health
 from backend.tests.test_registration import submit
@@ -558,6 +558,103 @@ def test_device_mode_without_configured_webcam_never_auto_selects(
         assert component(snapshot, "Webcam")["status"] == "Unavailable"
         assert component(snapshot, "Webcam")["cause_codes"] == ["NOT_READY"]
         assert enumerated is False
+
+
+def test_ble_terminal_auto_selects_controller_and_fails_closed_on_zero_or_multiple(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTerminalTransport()
+
+    @contextmanager
+    def open_transport():
+        yield transport
+
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [])
+    calls: list[tuple[str | None, bool]] = []
+    devices: list = []
+
+    @contextmanager
+    def fake_open_controller(selected_serial: str | None = None, *, allow_bluetooth: bool = False):
+        calls.append((selected_serial, allow_bluetooth))
+        yield lambda: fresh_reports(devices)
+
+    monkeypatch.setattr("backend.app.main.open_windows_controller", fake_open_controller)
+
+    # 1. Single Bluetooth controller with controller_serial=None -> auto-selects and becomes Ready.
+    devices[:] = [bt_device(1, serial=SERIAL)]
+    auto_root = tmp_path / "auto"
+    auto_root.mkdir()
+    with authorized_client(
+        Config(auto_root, backend_mode="ble_terminal"), ble_terminal_transport=open_transport,
+    ) as (client, _boot, headers):
+        health = wait_for(client, "/health", headers, lambda data: component(data, "Controller")["status"] == "Ready")
+        snapshot = wait_for(client, "/snapshot", headers, lambda data: component(data, "Controller")["status"] == "Ready")
+        assert component(health, "Controller")["status"] == "Ready"
+        assert component(snapshot, "Controller")["status"] == "Ready"
+        assert calls and calls[0] == (None, True)
+
+        # Two valid controllers -> fails closed (Unavailable / NOT_READY).
+        devices.append(device(2, serial="01-23-45-67-89-ab"))
+        dropped = wait_for(
+            client, "/health", headers, lambda data: component(data, "Controller")["status"] == "Unavailable",
+        )
+        assert component(dropped, "Controller")["cause_codes"] == ["NOT_READY"]
+
+    # 2. Zero controllers -> stays Unavailable.
+    calls.clear()
+    devices[:] = []
+    empty_root = tmp_path / "empty"
+    empty_root.mkdir()
+    with authorized_client(
+        Config(empty_root, backend_mode="ble_terminal"), ble_terminal_transport=open_transport,
+    ) as (client, _boot, headers):
+        sleep(0.08)
+        health = client.get(API + "/health", headers=headers).json()
+        snapshot = client.get(API + "/snapshot", headers=headers).json()
+        assert component(health, "Controller")["status"] == "Unavailable"
+        assert component(health, "Controller")["cause_codes"] == ["NOT_READY"]
+        assert component(snapshot, "Controller")["status"] == "Unavailable"
+        assert calls and calls[0] == (None, True)
+
+    # 3. Explicit controller_serial override selects only that serial even with 2 controllers present.
+    calls.clear()
+    devices[:] = [device(1, serial=SERIAL), bt_device(2, serial="01-23-45-67-89-ab")]
+    override_root = tmp_path / "override_ctrl"
+    override_root.mkdir()
+    with authorized_client(
+        Config(override_root, backend_mode="ble_terminal", controller_serial=SERIAL),
+        ble_terminal_transport=open_transport,
+    ) as (client, _boot, headers):
+        health = wait_for(client, "/health", headers, lambda data: component(data, "Controller")["status"] == "Ready")
+        assert component(health, "Controller")["status"] == "Ready"
+        assert calls and calls[0] == (SERIAL, True)
+
+
+def test_device_mode_without_configured_controller_never_auto_selects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profile, interfaces, evidence, artifact = device_documents()
+    interfaces["controller"] = None
+    write_device_documents(tmp_path, profile, interfaces, evidence, artifact)
+
+    opened = False
+
+    @contextmanager
+    def fail_if_called(selected_serial: str | None = None, *, allow_bluetooth: bool = False):
+        nonlocal opened
+        opened = True
+        yield lambda: ()
+
+    monkeypatch.setattr("backend.app.main.open_windows_controller", fail_if_called)
+
+    with authorized_client(Config(tmp_path, backend_mode="device")) as (client, _boot, headers):
+        health = client.get(API + "/health", headers=headers).json()
+        snapshot = client.get(API + "/snapshot", headers=headers).json()
+        assert component(health, "Controller")["status"] == "Unavailable"
+        assert component(health, "Controller")["cause_codes"] == ["NOT_READY"]
+        assert component(snapshot, "Controller")["status"] == "Unavailable"
+        assert component(snapshot, "Controller")["cause_codes"] == ["NOT_READY"]
+        assert opened is False
 
 
 def test_ble_terminal_live_proximity_advisory_transitions_and_preserves_command_readiness(

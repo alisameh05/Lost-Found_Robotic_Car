@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { useEligibleSearchSetup, useRefreshRuntime, useRuntime, useRuntimeView } from "@/features/runtime";
 import type { Component, FrontendProfile, Proximity, Snapshot } from "@/generated/api-v1";
@@ -184,4 +184,34 @@ test("ble-terminal-v1 preserves Recorded robot video label on Devices", () => {
   render(<DevicesScreen />);
   expect(screen.getByText(/Unqualified direct F\/B\/L\/R\/S commands/)).toBeTruthy();
   expect(screen.getByText("Recorded robot video")).toBeTruthy();
+});
+
+test("ble-terminal profiles show DualShock 4 USB/Bluetooth guidance while preserving local-controller-v1 copy", () => {
+  const unknownProximity: Proximity = {
+    state: "Unknown",
+    warning_latched: false,
+    distance_mm: null,
+    sample_seq: null,
+    source_epoch: null,
+    observed_at_ms: null,
+  };
+
+  for (const profileId of ["ble-terminal-v1", "ble-terminal-camera-v1"]) {
+    setupView(makeProfile(profileId), unknownProximity);
+    render(<DevicesScreen />);
+    fireEvent.change(screen.getByLabelText("Readiness mode"), { target: { value: "Controller" } });
+    expect(
+      screen.getByText(
+        "Connect one Sony DualShock 4 by USB data cable or Windows Bluetooth (or set LAF_CONTROLLER_SERIAL). Close DS4Windows or Steam Input if they hide the controller.",
+      ),
+    ).toBeTruthy();
+    cleanup();
+  }
+
+  setupView(makeProfile("local-controller-v1"), unknownProximity);
+  render(<DevicesScreen />);
+  fireEvent.change(screen.getByLabelText("Readiness mode"), { target: { value: "Controller" } });
+  expect(
+    screen.getByText("Connect the configured DualShock 4 by USB and check that Windows recognizes it."),
+  ).toBeTruthy();
 });

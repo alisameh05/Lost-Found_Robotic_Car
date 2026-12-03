@@ -225,16 +225,22 @@ def create_app(
                         open_webcam,
                         lambda: open_hand_landmarker(config.gesture_assets), encode_preview, clock=runtime.storage.monotonic,
                     )
-                if ((device or ble_terminal) and (controller_identity is not None or controller is not None)) or fixture in (
-                    LOCAL_CONTROLLER_PROFILE_NAME, PHASE_06_PROFILE_NAME,
+                if (
+                    ble_terminal
+                    or (device and (controller_identity is not None or controller is not None))
+                    or fixture in (LOCAL_CONTROLLER_PROFILE_NAME, PHASE_06_PROFILE_NAME)
                 ):
                     deadline = (
                         active_simulation.controller_deadline_seconds if active_simulation
                         else profile.bound("input_sample_deadline_ms") / 1000
                     )
                     realtime.controller = controller or Controller(
-                        controller_identity, deadline, lambda: open_windows_controller(controller_identity),
+                        controller_identity,
+                        deadline,
+                        lambda: open_windows_controller(controller_identity, allow_bluetooth=ble_terminal),
                         clock=runtime.storage.monotonic,
+                        auto_select=ble_terminal and controller_identity is None,
+                        allow_bluetooth=ble_terminal,
                     )
             startup = asyncio.create_task(runtime.initialize())
             tasks: tuple[asyncio.Task[None], ...] = ()
