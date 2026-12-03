@@ -17,6 +17,8 @@ from backend.app.runtime import RecordsRuntime
 from backend.app.simulation import load_simulation
 from backend.app.storage import RecordsStorage
 from backend.app.webcam import (
+    MAX_CONSECUTIVE_SLOW_FRAMES,
+    TRANSIENT_READ_RETRIES,
     AcquiredImage,
     ReadFrame,
     Recognition,
@@ -437,3 +439,150 @@ def test_resolve_default_windows_camera_fails_closed_when_absent_or_ambiguous(
     with pytest.raises(OSError):
         with open_windows_camera(resolved):
             pass
+
+
+def test_single_slow_midstream_frame_preserves_epoch_while_sustained_stalls_rotate() -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition
+    now = 1.0
+    read_queue: Queue[tuple[float, object]] = Queue()
+    frame_ready = Event()
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        def read() -> object:
+            nonlocal now
+            delta, payload = read_queue.get(timeout=1.0)
+            now += delta
+            frame_ready.set()
+            return payload
+
+        yield read
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        yield lambda _bgr: Pose("No hand detected")
+
+    adapter = Webcam(composition.profile, camera, recognizer, lambda _bgr, _lbl, _lim: b"jpg", lambda: now)
+    adapter.start()
+    try:
+        # 1. Timely initial frame establishes epoch1.
+        read_queue.put((0.03, object()))
+        deadline = monotonic() + 1.5
+        while not adapter.recognition_ready() and monotonic() < deadline:
+            sleep(0.005)
+        assert adapter._frame is not None
+        epoch1 = adapter._frame.epoch
+        seq1 = adapter._frame.sequence
+
+        # 2. A single slow read (>= 240 ms) is discarded (failing closed) without rotating epoch.
+        frame_ready.clear()
+        read_queue.put((0.30, object()))
+        assert frame_ready.wait(1.0)
+        sleep(0.02)
+        assert not adapter.recognition_ready()
+        assert adapter._frame is not None and adapter._frame.epoch == epoch1 and adapter._frame.sequence == seq1
+
+        # 3. Next timely frame resumes seamlessly on the same stream epoch.
+        frame_ready.clear()
+        read_queue.put((0.03, object()))
+        deadline = monotonic() + 1.5
+        while not adapter.recognition_ready() and monotonic() < deadline:
+            sleep(0.005)
+        assert adapter._frame is not None
+        assert adapter._frame.epoch == epoch1
+        assert adapter._frame.sequence == seq1 + 1
+
+        # 4. Sustained consecutive slow reads clear capture and rotate stream epoch.
+        for _ in range(MAX_CONSECUTIVE_SLOW_FRAMES):
+            frame_ready.clear()
+            read_queue.put((0.30, object()))
+            assert frame_ready.wait(1.0)
+        deadline = monotonic() + 1.0
+        while adapter._frame is not None and monotonic() < deadline:
+            sleep(0.005)
+        assert adapter._frame is None
+
+        read_queue.put((0.03, object()))
+        deadline = monotonic() + 1.5
+        while not adapter.recognition_ready() and monotonic() < deadline:
+            sleep(0.005)
+        assert adapter._frame is not None and adapter._frame.epoch != epoch1
+    finally:
+        read_queue.put((0.01, object()))
+        adapter.close()
+
+
+def test_open_windows_camera_sets_buffersize_and_retries_transient_empty_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    np = pytest.importorskip("numpy")
+    valid_bgr = np.zeros((480, 640, 3), dtype=np.uint8)
+    wrong_bgr = np.zeros((240, 320, 3), dtype=np.uint8)
+    responses: list[tuple[bool, object]] = [
+        *[(False, None) for _ in range(TRANSIENT_READ_RETRIES)],
+        (True, valid_bgr),
+        *[(False, None) for _ in range(TRANSIENT_READ_RETRIES + 1)],
+    ]
+    set_calls: list[tuple[int, int]] = []
+
+    class FakeCapture:
+        def __init__(self, _index: int, _backend: int) -> None:
+            self.opened = True
+
+        def isOpened(self) -> bool:
+            return self.opened
+
+        def getBackendName(self) -> str:
+            return "DSHOW"
+
+        def set(self, prop: int, value: int) -> bool:
+            set_calls.append((prop, value))
+            return True
+
+        def read(self) -> tuple[bool, object]:
+            return responses.pop(0)
+
+        def release(self) -> None:
+            self.opened = False
+
+    class FakeCv2:
+        __version__ = "4.11.0"
+        CAP_DSHOW = 700
+        CAP_PROP_FRAME_WIDTH = 3
+        CAP_PROP_FRAME_HEIGHT = 4
+        CAP_PROP_FPS = 5
+        CAP_PROP_BUFFERSIZE = 38
+        VideoCapture = FakeCapture
+
+    monkeypatch.setattr("backend.app.webcam.version", lambda _pkg: "4.11.0.86")
+    monkeypatch.setattr("backend.app.webcam.import_module", lambda _name: FakeCv2)
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [(0, "Integrated Camera", r"\\?\usb#cam")])
+    monkeypatch.setattr("backend.app.webcam.sleep", lambda _s: None)
+
+    with open_windows_camera(r"\\?\usb#cam") as read:
+        assert (FakeCv2.CAP_PROP_BUFFERSIZE, 1) in set_calls
+        frame = read()
+        assert frame is valid_bgr
+        with pytest.raises(OSError):
+            read()
+
+    # Wrong frame dimensions must fail immediately without retrying.
+    responses[:] = [(True, wrong_bgr), (True, valid_bgr)]
+    with open_windows_camera(r"\\?\usb#cam") as read:
+        with pytest.raises(OSError):
+            read()
+        assert len(responses) == 1
+
+
+def test_ble_terminal_profiles_relax_webcam_deadline_while_preserving_other_profiles() -> None:
+    for profile_name in ("ble-terminal-v1", "ble-terminal-camera-v1"):
+        sim = load_simulation(profile_name)
+        assert sim is not None
+        assert sim.profile.bound("input_sample_deadline_ms") == 500
+        assert sim.controller_deadline_ms == 180
+
+    for strict_name in ("local-gestures-v1", "phase-06-v1"):
+        sim = load_simulation(strict_name)
+        assert sim is not None
+        assert sim.profile.bound("input_sample_deadline_ms") == 240

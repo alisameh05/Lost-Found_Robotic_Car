@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import sys
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
@@ -14,14 +15,18 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from backend.app import realtime
+from backend.app import ble_terminal_link, realtime
 from backend.app.ble_link import CHARACTERISTIC, SERVICE
 from backend.app.ble_terminal_link import (
+    CACHE_INVALIDATE_FAILURES,
     DIRECTION_BYTES,
     STOP_BYTE,
+    BleTarget,
     BleTerminalCommandLink,
     BleTerminalTransport,
+    ble_terminal_opener,
     normalize_ble_address,
+    open_ble_terminal,
     parse_proximity_line,
 )
 from backend.app.config import Config
@@ -138,6 +143,177 @@ def test_ble_terminal_transport_writes_ascii_reads_notifications_and_detects_dis
         client.write_gatt_char.side_effect = bleak.BleakError("Dropped")
         with pytest.raises(OSError):
             transport.write(b"S")
+
+
+def test_ble_terminal_transport_prefers_write_without_response_and_handles_disconnect_callback() -> None:
+    pytest.importorskip("bleak")
+    client = Mock(connect=AsyncMock(), start_notify=AsyncMock(), write_gatt_char=AsyncMock())
+    characteristic = client.services.get_service.return_value.get_characteristic.return_value
+    characteristic.properties = ["read", "write", "write-without-response", "notify"]
+    client.is_connected = True
+
+    with asyncio.Runner() as runner:
+        transport = BleTerminalTransport(runner, client, 0.2)
+        runner.run(transport.connect())
+        transport.write(b"F")
+        client.write_gatt_char.assert_awaited_once_with(characteristic, b"F", response=False)
+
+        assert transport.wait(0.01) is True
+        transport._notification(characteristic, bytearray(b"D:250\n"))
+        assert transport.read() == b"D:250\n"
+
+        transport.handle_disconnect(client)
+        assert transport.poll() is False
+        assert transport.wait(0.05) is False
+        with pytest.raises(OSError):
+            transport.write(b"S")
+
+
+def test_open_ble_terminal_cached_fallback_cleans_up_partial_connect_and_skips_throughput(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bleak_mod = pytest.importorskip("bleak")
+    bleak_exc = pytest.importorskip("bleak.exc")
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    calls: list[dict[str, object]] = []
+    created_clients: list[Mock] = []
+
+    def fake_client(device, *, services=None, disconnected_callback=None, winrt=None):
+        attempt = len(calls)
+        calls.append({
+            "address": device.address,
+            "services": services,
+            "disconnected_callback": disconnected_callback,
+            "winrt": winrt,
+        })
+        client = Mock(
+            connect=AsyncMock(),
+            disconnect=AsyncMock(),
+            start_notify=AsyncMock(),
+            write_gatt_char=AsyncMock(),
+        )
+        characteristic = client.services.get_service.return_value.get_characteristic.return_value
+        characteristic.properties = ["write", "write-without-response", "notify"]
+        client.is_connected = True
+        requester = Mock()
+        client._backend = Mock(_requester=requester)
+        if attempt == 0:
+            # Partial connect failure after connect() succeeds must still disconnect candidate.
+            client.start_notify.side_effect = bleak_exc.BleakError("CCCD write failed")
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(bleak_mod, "BleakClient", fake_client)
+
+    with open_ble_terminal("C6:1F:72:B5:76:EA") as transport:
+        assert transport.poll() is True
+        assert len(calls) == 2
+        assert calls[0]["services"] == [SERVICE]
+        assert calls[0]["winrt"] == {"use_cached_services": True, "address_type": "public"}
+        assert calls[1]["services"] == [SERVICE]
+        assert calls[1]["winrt"] == {"use_cached_services": False, "address_type": "public"}
+        assert callable(calls[1]["disconnected_callback"])
+        # First candidate must have been disconnected after partial failure.
+        created_clients[0].disconnect.assert_awaited_once()
+        # Throughput-optimized parameter override must not be forced in ble_terminal mode.
+        created_clients[1]._backend._requester.request_preferred_connection_parameters.assert_not_called()
+
+    created_clients[1].disconnect.assert_awaited_once()
+
+
+def test_ble_terminal_opener_caches_resolved_target_and_invalidates_after_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolve_calls = 0
+    open_calls: list[tuple[str | None, str | None]] = []
+    should_fail = False
+
+    async def fake_resolve(_address: str | None, _name: str) -> BleTarget:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return BleTarget("C6:1F:72:B5:76:EA", "public")
+
+    @contextmanager
+    def fake_open(address: str | None, _name: str = "HC-05", *, write_timeout: float = 1.0, address_type=None):
+        del write_timeout
+        open_calls.append((address, address_type))
+        if should_fail:
+            raise OSError("Transient disconnect")
+        yield FakeTerminalTransport()
+
+    monkeypatch.setattr(ble_terminal_link, "resolve_ble_target", fake_resolve)
+    monkeypatch.setattr(ble_terminal_link, "open_ble_terminal", fake_open)
+
+    opener = ble_terminal_opener(None, "HC-05")
+    with opener():
+        pass
+    with opener():
+        pass
+    assert resolve_calls == 1
+    assert open_calls == [("C6:1F:72:B5:76:EA", "public"), ("C6:1F:72:B5:76:EA", "public")]
+
+    should_fail = True
+    for _ in range(CACHE_INVALIDATE_FAILURES):
+        with pytest.raises(OSError):
+            with opener():
+                pass
+    assert resolve_calls == 1
+
+    should_fail = False
+    with opener():
+        pass
+    assert resolve_calls == 2
+
+
+def test_ble_terminal_link_sends_idle_keepalive_suppresses_during_drive_and_resets_backoff() -> None:
+    now = 100.0
+    transport = FakeTerminalTransport()
+    open_times: list[float] = []
+    allow_connect = True
+
+    @contextmanager
+    def open_transport():
+        open_times.append(monotonic())
+        if not allow_connect or not transport.connected:
+            raise OSError("Unavailable")
+        yield transport
+
+    link = BleTerminalCommandLink(
+        open_transport,
+        clock=lambda: now,
+        renew_interval=0.05,
+        keepalive_interval=0.1,
+        reconnect_delay=0.05,
+        max_reconnect_delay=0.4,
+        stable_seconds=5.0,
+    )
+    link.start()
+    try:
+        wait_until(lambda: link.probe() and transport.writes == [STOP_BYTE])
+
+        # Idle keepalive sends periodic STOP_BYTE without affecting readiness.
+        now += 0.12
+        wait_until(lambda: len(transport.writes) >= 2 and transport.writes[-1] == STOP_BYTE)
+        assert link.probe() is True
+
+        # Active drive suppresses idle STOP_BYTE keepalive even past keepalive_interval.
+        assert link.pulse(1, "forward", now + 10.0) is None
+        wait_until(lambda: link.output == "forward" and transport.writes[-1] == DIRECTION_BYTES["forward"])
+        before_drive_wait = len(transport.writes)
+        now += 0.25
+        sleep(0.08)
+        assert all(write != STOP_BYTE for write in transport.writes[before_drive_wait:])
+
+        # Stable connection drop resets reconnect backoff back to reconnect_delay.
+        now += 6.0
+        transport.connected = False
+        wait_until(lambda: not link.probe())
+        link.revoke(1, "CommandUnavailable")
+        transport.connected = True
+        wait_until(lambda: link.probe())
+    finally:
+        link.close()
 
 
 def test_ble_terminal_link_sends_stop_directions_revoke_and_handles_disconnect() -> None:
