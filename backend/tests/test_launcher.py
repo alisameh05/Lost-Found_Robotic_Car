@@ -162,3 +162,41 @@ def test_launcher_rejects_invalid_robot_camera_url_and_forwards_valid_flag(tmp_p
         assert forwarded.returncode != 0
         assert f"Frontend cannot bind 127.0.0.1:{occupied}" in forwarded.stdout + forwarded.stderr
         assert not (tmp_path / "LostAndFound").exists()
+
+
+def test_config_trims_controller_serial_and_launcher_validates_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.app.config import Config
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("LAF_CONTROLLER_SERIAL", "  12-34-56-78-9a-bc  ")
+    assert Config.from_environment().controller_serial == "12-34-56-78-9a-bc"
+    monkeypatch.setenv("LAF_CONTROLLER_SERIAL", "   ")
+    assert Config.from_environment().controller_serial is None
+
+    bad = launch(
+        tmp_path,
+        extra_args=["-BluetoothTerminal", "-ControllerSerial", "not-a-serial"],
+    )
+    assert bad.returncode != 0
+    assert "12-hex" in (bad.stdout + bad.stderr).lower() or "controller serial" in (bad.stdout + bad.stderr).lower()
+    assert not (tmp_path / "LostAndFound").exists()
+
+    if not (ROOT / "frontend/.next/BUILD_ID").is_file():
+        pytest.skip("Build the production frontend to check launcher port diagnostics.")
+    with socket.socket() as listener, socket.socket() as spare:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        spare.bind(("127.0.0.1", 0))
+        occupied = listener.getsockname()[1]
+        free = spare.getsockname()[1]
+        spare.close()
+        forwarded = launch(
+            tmp_path,
+            extra_args=["-BluetoothTerminal", "-ControllerSerial", "12:34:56:78:9a:bc"],
+            LAF_FRONTEND_PORT=str(occupied),
+            LAF_BACKEND_PORT=str(free),
+        )
+        assert forwarded.returncode != 0
+        assert f"Frontend cannot bind 127.0.0.1:{occupied}" in forwarded.stdout + forwarded.stderr
+        assert not (tmp_path / "LostAndFound").exists()

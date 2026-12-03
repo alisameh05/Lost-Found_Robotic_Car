@@ -17,7 +17,7 @@ from threading import Event, Thread
 from time import monotonic
 from typing import Any, cast
 
-from .app.config import LOOPBACK, Config
+from .app.config import LOOPBACK, Config, serial_key
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
@@ -168,16 +168,26 @@ def finish_process(process: subprocess.Popen[bytes], service: str, grace: float)
         return False
 
 
-def launch(*, open_browser: bool, bluetooth_terminal: bool = False, robot_camera_url: str | None = None) -> int:
+def launch(
+    *, open_browser: bool, bluetooth_terminal: bool = False,
+    robot_camera_url: str | None = None, controller_serial: str | None = None,
+) -> int:
     if bluetooth_terminal:
         os.environ["LAF_BACKEND_MODE"] = "ble_terminal"
     else:
         os.environ.setdefault("LAF_BACKEND_MODE", "device")
     if robot_camera_url is not None:
         os.environ["LAF_ROBOT_CAMERA_URL"] = robot_camera_url
+    if controller_serial is not None:
+        trimmed_serial = controller_serial.strip()
+        if serial_key(trimmed_serial) is None:
+            raise LaunchError("Controller serial must be a non-zero 12-hex DualShock 4 address (e.g. 12-34-56-78-9a-bc).")
+        os.environ["LAF_CONTROLLER_SERIAL"] = trimmed_serial
     for name in ("LAF_YOLOE_ASSETS", "LAF_GESTURE_ASSETS"):
         os.environ.setdefault(name, str(ROOT / ".local-runtime/assets"))
     config = Config.from_environment()
+    if config.controller_serial is not None and serial_key(config.controller_serial) is None:
+        raise LaunchError("LAF_CONTROLLER_SERIAL must be a non-zero 12-hex DualShock 4 address (e.g. 12-34-56-78-9a-bc).")
     node = installed_node()
     next_bin = FRONTEND / "node_modules/next/dist/bin/next"
     frontend_guard = FRONTEND / "scripts/exit-with-launcher.mjs"
@@ -247,6 +257,10 @@ def main() -> int:
         "--robot-camera-url", default=None,
         help="Optional local ESP32-CAM HTTP/MJPEG URL for ble_terminal mode (e.g. http://192.168.1.50:81/stream).",
     )
+    parser.add_argument(
+        "--controller-serial", default=None,
+        help="Optional 12-hex DualShock 4 serial/MAC override (sets LAF_CONTROLLER_SERIAL).",
+    )
     args = parser.parse_args()
     if sys.platform != "win32" or sys.version_info[:2] != (3, 11):
         print("Use the installed Windows Python 3.11 application runtime.", file=sys.stderr)
@@ -256,6 +270,7 @@ def main() -> int:
             open_browser=not args.no_browser,
             bluetooth_terminal=args.bluetooth_terminal,
             robot_camera_url=args.robot_camera_url,
+            controller_serial=args.controller_serial,
         )
     except (LaunchError, OSError, ValueError, subprocess.SubprocessError) as exc:
         print(str(exc), file=sys.stderr)

@@ -58,6 +58,12 @@ export function observedDevicePath(component: ComponentName, profile?: FrontendP
   if (component === "Webcam" && sources.localGestures) {
     return { ...path, check: "Check the selected Windows webcam, camera access, and the local Hand Landmarker installation." };
   }
+  if (component === "Controller" && sources.bleTerminal) {
+    return {
+      ...path,
+      check: "Connect one Sony DualShock 4 by USB data cable or Windows Bluetooth (or set LAF_CONTROLLER_SERIAL). Close DS4Windows or Steam Input if they hide the controller.",
+    };
+  }
   if (component === "Controller" && sources.localController) {
     return { ...path, check: "Connect the configured DualShock 4 by USB and check that Windows recognizes it." };
   }
