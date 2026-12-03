@@ -1,6 +1,7 @@
 param(
     [switch]$BluetoothTerminal,
     [string]$RobotCameraUrl,
+    [string]$ControllerSerial,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ForwardArgs
 )
@@ -21,6 +22,9 @@ if ($BluetoothTerminal) {
 }
 if ($RobotCameraUrl) {
     $launcherArgs += @('--robot-camera-url', $RobotCameraUrl)
+}
+if ($ControllerSerial) {
+    $launcherArgs += @('--controller-serial', $ControllerSerial)
 }
 if ($ForwardArgs) {
     $launcherArgs += $ForwardArgs

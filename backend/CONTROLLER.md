@@ -6,7 +6,7 @@
 
 Install the hash-locked Windows x64 Python 3.11 runtime using `./experiments/vision/setup.ps1`. The lock pins Pygame 2.6.1, and the adapter also requires its SDL 2.28.4 runtime. See the [locked dependencies](../experiments/vision/requirements.lock) and [notices](../experiments/vision/NOTICES.md).
 
-Connect the selected controller with a USB data cable and run the discovery command below. A device entry shows the SDL instance, serial, Windows HID path and last valid USB report's tick and normalized input. Release the D-pad and Circle before starting. Copy the selected unit's serial to private local configuration.
+Connect the selected controller with a USB data cable (or pair it via Windows Bluetooth for `ble_terminal` mode) and run the diagnostic command below. Each SDL-visible entry lists the SDL index and instance, device name, VID/PID, transport (`usb` or `bluetooth`), HIDAPI driver status, button/axis/hat counts, serial, Windows HID path, last decoded report's tick and normalized input, and any rejection reason (for example `non_hidapi_driver`, `unsupported_vid_pid`, `unsupported_path`, `bluetooth_disabled`, `missing_serial`, `capability_mismatch`, `feature_report_mismatch`, or `drain_saturated`). Release the D-pad and Circle before starting. For `local-controller-v1` or `device` mode, copy the selected USB unit's serial to private local configuration; in `ble_terminal` mode (`./launch.ps1 -BluetoothTerminal`), a single Sony DualShock 4 over USB or Bluetooth is auto-selected when `LAF_CONTROLLER_SERIAL` / `-ControllerSerial` is unset.
 
 ```powershell
 $visionPython = (Resolve-Path '.local-runtime/venv/Scripts/python.exe').Path
@@ -16,7 +16,13 @@ $env:LAF_CONTROLLER_SERIAL = '<serial from the selected USB controller>'
 & $visionPython -m backend.app
 ```
 
-The adapter checks Sony VID `054C`, PID `05C4` or `09CC`, a matching serial and the Windows USB HID path. It requires the SDL HIDAPI profile with 16 digital buttons, six axes and no hats. The adapter checks the serial again using USB feature report `0x12` on each newly opened input handle, since a Windows HID path can be reused. A second unit with another serial cannot take over, and duplicate identities make the path unavailable. Change the selected unit through a disarmed backend restart.
+For `local-controller-v1` and `device` mode, the adapter checks Sony VID `054C`, PID `05C4` or `09CC`, a matching serial and the Windows USB HID path, and verifies the serial using USB feature report `0x12`. In `ble_terminal` mode, it also accepts Windows Bluetooth HID DualShock 4 paths with `SDL_JOYSTICK_HIDAPI_PS4_RUMBLE=1`, decoding 78-byte extended `0x11`–`0x14` reports and verifying the raw handle serial via `SDL_hid_get_serial_number_string`. Both transports require the SDL HIDAPI profile with 16 digital buttons, six axes and no hats. A second unit with another serial cannot take over during an active session, and duplicate/ambiguous controllers make the path unavailable.
+
+## Windows troubleshooting
+
+- **No controller listed or only charge-only power:** Many micro-USB cables carry power wires only without USB data lines; switch to a known USB data cable or pair the DualShock 4 over Windows Bluetooth (`Share + PS` until the lightbar double-flashes, then add `Wireless Controller` in Windows Bluetooth settings).
+- **`unsupported_vid_pid` / `non_hidapi_driver` / missing `054C`:** Tools such as DS4Windows, Steam Input, or HidHide can hide the raw Sony HIDAPI device or emulate an Xbox 360 controller (`045E:028E`). Close DS4Windows and disable Steam PlayStation Controller Support before launching.
+- **Spurious dropouts under AI/CPU load:** The adapter flushes up to 512 stale pre-open HID reports on initial open and drains up to 256 reports per 15 ms poll; if `drain_saturated` persists, reconnect the controller or switch from a congested hub to a direct port.
 
 ## Mapping and recovery
 

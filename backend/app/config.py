@@ -1,8 +1,16 @@
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 LOOPBACK = "127.0.0.1"
+
+
+def serial_key(serial: str | None) -> str | None:
+    if not serial:
+        return None
+    key = serial.lower().replace("-", "").replace(":", "")
+    return key if re.fullmatch(r"[0-9a-f]{12}", key) and key != "000000000000" else None
 
 
 def read_port(name: str, default: int) -> int:
@@ -73,7 +81,8 @@ class Config:
             from .esp32_http_camera import parse_robot_camera_url
 
             raw_camera_url = parse_robot_camera_url(raw_camera_url).url
+        controller_serial = (os.environ.get("LAF_CONTROLLER_SERIAL") or "").strip() or None
         return cls(root, frontend, backend, os.environ.get("LAF_SIMULATION_PROFILE"),
                    Path(assets).absolute() if assets else None, Path(robot).absolute() if robot else None,
                    os.environ.get("LAF_WEBCAM_DEVICE_PATH"), Path(gesture_assets).absolute() if gesture_assets else None,
-                   os.environ.get("LAF_CONTROLLER_SERIAL"), mode, ble_address, ble_name, raw_camera_url)
+                   controller_serial, mode, ble_address, ble_name, raw_camera_url)
