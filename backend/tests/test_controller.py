@@ -241,6 +241,8 @@ def test_path_transport_and_bluetooth_report_decoding() -> None:
     assert native.decode_ps4_report(bt_report(11, disconnected=True), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11, report_id=0x15), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11)[:64], "bluetooth") is None
+    assert native.decode_ps4_report(bt_report(11, tick=123) + bytes(547 - 78), "bluetooth") == (123, "forward")
+    assert native.decode_ps4_report(bt_report(11) + bytes(548 - 78), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11), "usb") is None
 
 
