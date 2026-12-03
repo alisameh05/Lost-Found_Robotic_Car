@@ -1,5 +1,6 @@
 """Local webcam capture, recognition and protected preview for the T4 profile."""
 
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -8,7 +9,7 @@ from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
 from threading import Condition, Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
 
@@ -16,9 +17,14 @@ from .gestures import Hand, Point, Pose, StableGesture, classify
 from .motion import InputSample, InputScope, Intent
 from .simulation import Capture, QualificationProfile
 
+LOGGER = logging.getLogger(__name__)
+
 WIDTH, HEIGHT, FPS = 640, 480, 30
 POLL_SECONDS = 0.015
 RETRY_SECONDS = 0.5
+MAX_CONSECUTIVE_SLOW_FRAMES = 3
+TRANSIENT_READ_RETRIES = 3
+TRANSIENT_READ_DELAY_SECONDS = 0.01
 TASK_SIZE = 7819105
 TASK_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
 VERSIONS = {"mediapipe": "0.10.32", "opencv-contrib-python": "4.11.0.86", "numpy": "1.26.4"}
@@ -146,11 +152,14 @@ class Webcam:
             return WebcamObservation(preview, recognition_at, sample)
 
     def _capture(self) -> None:
+        last_error: str | None = None
         while not self._stop.is_set():
             try:
                 with self._camera() as read:
+                    last_error = None
                     epoch = uuid4().hex
                     sequence = 0
+                    slow_streak = 0
                     while not self._stop.is_set():
                         with self._changed:
                             at, scope = self._clock(), self._scope
@@ -161,16 +170,35 @@ class Webcam:
                                 raise OSError("Webcam acquisition time is outside its read interval.")
                             at, image = image.at, image.bgr
                         if received_at - at >= self._deadline:
-                            # Opening a DirectShow device can delay its first
-                            # frame. Discard it without repeatedly reopening.
-                            self._clear_capture()
-                            epoch, sequence = uuid4().hex, 0
+                            # Discard frames over the freshness deadline so they cannot authorize motion.
+                            # Keep the current stream epoch across a slow startup frame or brief hiccup
+                            # so /video/webcam does not disconnect with 1008 on a single slow DirectShow read.
+                            if sequence == 0:
+                                LOGGER.debug(
+                                    "Discarding slow webcam startup frame (%.0f ms >= %.0f ms)",
+                                    (received_at - at) * 1000, self._deadline * 1000,
+                                )
+                                continue
+                            slow_streak += 1
+                            LOGGER.warning(
+                                "Discarding slow webcam frame (%.0f ms >= %.0f ms; streak=%d/%d)",
+                                (received_at - at) * 1000, self._deadline * 1000,
+                                slow_streak, MAX_CONSECUTIVE_SLOW_FRAMES,
+                            )
+                            if slow_streak >= MAX_CONSECUTIVE_SLOW_FRAMES:
+                                self._clear_capture()
+                                epoch, sequence, slow_streak = uuid4().hex, 0, 0
                             continue
+                        slow_streak = 0
                         sequence += 1
                         with self._changed:
                             self._frame = WebcamFrame(epoch, sequence, at, scope, image)
                             self._changed.notify_all()
-            except Exception:
+            except Exception as error:
+                detail = str(error)
+                log = LOGGER.warning if detail != last_error else LOGGER.debug
+                log("Webcam capture unavailable (%s); retrying in %.2fs", detail, RETRY_SECONDS)
+                last_error = detail
                 self._clear_capture()
                 self._stop.wait(RETRY_SECONDS)
 
@@ -185,10 +213,12 @@ class Webcam:
 
     def _recognize(self) -> None:
         previous: WebcamFrame | None = None
+        last_error: str | None = None
         while not self._stop.is_set():
             stable = StableGesture()
             try:
                 with self._recognizer() as recognize:
+                    last_error = None
                     while not self._stop.is_set():
                         with self._changed:
                             self._changed.wait_for(lambda: self._stop.is_set() or (
@@ -218,7 +248,11 @@ class Webcam:
                             if frame.scope and intent in ("invalid", "neutral"):
                                 self._interruption = InputSample(frame.scope, frame.at, "invalid")
                             self._changed.notify_all()
-            except Exception:
+            except Exception as error:
+                detail = str(error)
+                log = LOGGER.warning if detail != last_error else LOGGER.debug
+                log("Webcam gesture recognizer unavailable (%s); retrying in %.2fs", detail, RETRY_SECONDS)
+                last_error = detail
                 with self._changed:
                     self._result = None
                     self._last_recognized = None
@@ -245,7 +279,8 @@ class Webcam:
             previous = frame
             try:
                 jpeg = self._encode(frame.bgr, label, self._bytes)
-            except Exception:
+            except Exception as error:
+                LOGGER.warning("Webcam preview encode failed: %s", error)
                 continue
             with self._changed:
                 latest = self._frame
@@ -290,14 +325,27 @@ def open_windows_camera(device_path: str | None) -> Iterator[ReadFrame]:
         camera.set(cv.CAP_PROP_FRAME_WIDTH, WIDTH)
         camera.set(cv.CAP_PROP_FRAME_HEIGHT, HEIGHT)
         camera.set(cv.CAP_PROP_FPS, FPS)
+        camera.set(cv.CAP_PROP_BUFFERSIZE, 1)
         if not any(i == index and candidate == path for i, _, candidate in directshow_devices()):
             raise OSError("The camera selection changed during capture startup.")
+        LOGGER.info("Opened DirectShow webcam index=%d path=%s", index, path)
 
         def read() -> Any:
-            ok, bgr = camera.read()
-            if not ok or bgr.shape != (HEIGHT, WIDTH, 3) or bgr.dtype.name != "uint8":
+            for attempt in range(TRANSIENT_READ_RETRIES + 1):
+                ok, bgr = camera.read()
+                if ok and bgr is not None:
+                    if bgr.shape != (HEIGHT, WIDTH, 3) or bgr.dtype.name != "uint8":
+                        raise OSError("The selected camera stopped providing 640 x 480 BGR frames.")
+                    return bgr
+                if attempt < TRANSIENT_READ_RETRIES and camera.isOpened():
+                    LOGGER.warning(
+                        "Transient empty DirectShow read (%d/%d); retrying without reopening",
+                        attempt + 1, TRANSIENT_READ_RETRIES,
+                    )
+                    sleep(TRANSIENT_READ_DELAY_SECONDS)
+                    continue
                 raise OSError("The selected camera stopped providing 640 x 480 BGR frames.")
-            return bgr
+            raise OSError("The selected camera stopped providing 640 x 480 BGR frames.")
 
         yield read
     finally:

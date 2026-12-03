@@ -20,7 +20,7 @@
   "clock_uncertainty_limit_us": 2000,
   "camera_sync_interval_ms": 1000,
   "camera_sync_max_rtt_us": 8000,
-  "input_sample_deadline_ms": 240,
+  "input_sample_deadline_ms": 500,
   "command_ack_deadline_ms": 250,
   "serial_max_packet_bytes": 128,
   "serial_baud": 9600,

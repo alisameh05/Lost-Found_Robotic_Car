@@ -1,7 +1,7 @@
 import asyncio
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import replace
 from time import monotonic, perf_counter
 
@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse, Response
 from PIL import Image
 
 from .ble_link import open_selected_ble
-from .ble_terminal_link import BleTerminalCommandLink, OpenTerminalTransport, open_ble_terminal
+from .ble_terminal_link import BleTerminalCommandLink, OpenTerminalTransport, ble_terminal_opener
 from .camera_link import CameraLink, Exchange, open_http_exchange
 from .config import Config
 from .control import LeaseFailure, LeaseRejected, Revocation, parse_lease
@@ -57,6 +57,7 @@ from .simulation import (
 )
 from .storage import RecordsStorage, storage_unavailable
 from .webcam import (
+    ReadFrame,
     Webcam,
     encode_preview,
     open_hand_landmarker,
@@ -175,8 +176,8 @@ def create_app(
                 )
             elif ble_terminal and active_simulation is not None and profile:
                 command = BleTerminalCommandLink(
-                    ble_terminal_transport or (
-                        lambda: open_ble_terminal(config.ble_terminal_address, config.ble_terminal_name)
+                    ble_terminal_transport or ble_terminal_opener(
+                        config.ble_terminal_address, config.ble_terminal_name,
                     ),
                     clock=runtime.storage.monotonic,
                     renew_interval=profile.bound("command_renewal_interval_ms") / 1000,
@@ -199,11 +200,29 @@ def create_app(
                     or (device and (webcam_identity is not None or webcam is not None))
                     or fixture in (LOCAL_GESTURES_PROFILE_NAME, PHASE_06_PROFILE_NAME)
                 ):
+                    cached_webcam_path: str | None = None
+
+                    @contextmanager
+                    def open_webcam() -> Iterator[ReadFrame]:
+                        nonlocal cached_webcam_path
+                        path = (
+                            (cached_webcam_path or resolve_default_windows_camera(webcam_identity))
+                            if ble_terminal
+                            else webcam_identity
+                        )
+                        try:
+                            with open_windows_camera(path) as read:
+                                if ble_terminal and path is not None:
+                                    cached_webcam_path = path
+                                yield read
+                        except OSError:
+                            if ble_terminal and cached_webcam_path is not None and webcam_identity is None:
+                                cached_webcam_path = None
+                            raise
+
                     realtime.webcam = webcam or Webcam(
                         profile,
-                        lambda: open_windows_camera(
-                            resolve_default_windows_camera(webcam_identity) if ble_terminal else webcam_identity
-                        ),
+                        open_webcam,
                         lambda: open_hand_landmarker(config.gesture_assets), encode_preview, clock=runtime.storage.monotonic,
                     )
                 if ((device or ble_terminal) and (controller_identity is not None or controller is not None)) or fixture in (
