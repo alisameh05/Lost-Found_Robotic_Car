@@ -1,0 +1,417 @@
+"""Live HTTP /, /capture, :81/stream JPEG/MJPEG and Esp32HttpCameraLink validation."""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+import re
+import socket
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from io import BytesIO
+from typing import Any, TypeVar
+
+from PIL import Image
+
+from .diagnostics import DiagnosticLogger
+from .discovery import REPO_ROOT
+
+MAX_JPEG_BYTES = 64 * 1024
+EXPECTED_QVGA_SIZE = (320, 240)
+_BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class EndpointValidationResult:
+    """Aggregate result of live ESP32-CAM HTTP/MJPEG and backend link validation."""
+
+    passed: bool
+    ip_address: str
+    index_ok: bool
+    capture_ok: bool
+    capture_size_bytes: int | None
+    capture_dimensions: tuple[int, int] | None
+    stream_ok: bool
+    stream_frames_verified: int
+    backend_link_ok: bool
+    backend_capture_dimensions: tuple[int, int] | None = None
+    stream_url: str = ""
+    capture_url: str = ""
+    errors: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize validation results for structured JSON reporting."""
+        return asdict(self)
+
+
+def decode_and_verify_jpeg(
+    payload: bytes,
+    *,
+    max_bytes: int = MAX_JPEG_BYTES,
+    expected_size: tuple[int, int] | None = EXPECTED_QVGA_SIZE,
+) -> tuple[int, int]:
+    """Verify JPEG SOI/EOI markers, size bound, Pillow decode, and dimensions."""
+    if not payload:
+        raise ValueError("JPEG payload is empty.")
+    if len(payload) > max_bytes:
+        raise ValueError(f"JPEG size {len(payload)} exceeds {max_bytes} byte limit.")
+    if not payload.startswith(b"\xff\xd8") or not payload.endswith(b"\xff\xd9"):
+        raise ValueError("JPEG payload is missing valid SOI (FFD8) or EOI (FFD9) markers.")
+    with Image.open(BytesIO(payload), formats=["JPEG"]) as img:
+        img.load()
+        width, height = img.size
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid decoded image dimensions: {img.size}")
+        if expected_size is not None and img.size != expected_size:
+            raise ValueError(f"Expected {expected_size} JPEG frame, got {img.size}.")
+        return width, height
+
+
+def _http_get_direct(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    timeout_s: float = 5.0,
+    max_body_bytes: int = MAX_JPEG_BYTES + 8192,
+) -> tuple[int, dict[str, str], bytes]:
+    """Perform a direct, proxy-free, no-redirect HTTP/1.1 GET."""
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn.request("GET", path, headers={"Connection": "close"})
+        resp = conn.getresponse()
+        headers = {k.lower(): v for k, v in resp.getheaders()}
+        if 300 <= resp.status < 400:
+            raise ValueError(f"Unexpected HTTP redirect ({resp.status}) from {host}:{port}{path}")
+        body = resp.read(max_body_bytes + 1)
+        if len(body) > max_body_bytes:
+            raise ValueError(f"HTTP response body exceeded {max_body_bytes} bytes on {path}")
+        return resp.status, headers, body
+    finally:
+        conn.close()
+
+
+def _extract_boundary(content_type: str) -> bytes:
+    lower = content_type.lower()
+    if not lower.startswith("multipart/x-mixed-replace"):
+        raise ValueError(f"Unexpected stream Content-Type: {content_type!r}")
+    match = _BOUNDARY_RE.search(content_type)
+    if not match:
+        raise ValueError(f"Missing multipart boundary in Content-Type: {content_type!r}")
+    boundary = (match.group(1) or match.group(2) or "").strip().lstrip("-")
+    if not boundary:
+        raise ValueError("Empty multipart boundary.")
+    return boundary.encode("ascii")
+
+
+class _SocketStreamReader:
+    """Buffered HTTP/1.1 stream reader supporting raw and Transfer-Encoding: chunked bodies."""
+
+    def __init__(self, sock: socket.socket, *, deadline: float, timeout_s: float, max_bytes: int) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._timeout_s = timeout_s
+        self._max_bytes = max_bytes
+        self.raw = bytearray()
+        self.body = bytearray()
+        self.chunked = False
+        self.eof = False
+
+    def _recv_more(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for MJPEG stream data.")
+        self._sock.settimeout(min(remaining, self._timeout_s))
+        chunk = self._sock.recv(8192)
+        if not chunk:
+            self.eof = True
+            raise ValueError("MJPEG stream closed unexpectedly.")
+        self.raw.extend(chunk)
+        if len(self.raw) > self._max_bytes:
+            raise ValueError("MJPEG stream raw buffer exceeded safety bound.")
+
+    def read_http_head(self) -> tuple[int, dict[str, str]]:
+        while b"\r\n\r\n" not in self.raw:
+            self._recv_more()
+        head_end = self.raw.find(b"\r\n\r\n")
+        head_lines = bytes(self.raw[:head_end]).split(b"\r\n")
+        del self.raw[: head_end + 4]
+
+        status_line = head_lines[0].decode("ascii", errors="replace")
+        status_match = re.match(r"HTTP/1\.[01]\s+(\d{3})", status_line)
+        if not status_match:
+            raise ValueError(f"Invalid stream HTTP status line: {status_line!r}")
+        headers: dict[str, str] = {}
+        for raw_line in head_lines[1:]:
+            name, sep, value = raw_line.partition(b":")
+            if sep:
+                headers[name.decode("ascii", errors="replace").strip().lower()] = value.decode(
+                    "ascii", errors="replace"
+                ).strip()
+        self.chunked = headers.get("transfer-encoding", "").lower() == "chunked"
+        if not self.chunked and self.raw:
+            self.body.extend(self.raw)
+            self.raw.clear()
+        return int(status_match.group(1)), headers
+
+    def _decode_available_chunks(self) -> bool:
+        progressed = False
+        while True:
+            eol = self.raw.find(b"\r\n")
+            if eol == -1:
+                break
+            size_tok = bytes(self.raw[:eol]).split(b";", 1)[0].strip()
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size_tok):
+                raise ValueError(f"Malformed HTTP chunk size in stream: {size_tok!r}")
+            chunk_size = int(size_tok, 16)
+            if chunk_size == 0:
+                if len(self.raw) < eol + 4:
+                    break
+                del self.raw[: eol + 4]
+                self.eof = True
+                return True
+            needed = eol + 2 + chunk_size + 2
+            if len(self.raw) < needed:
+                break
+            payload = bytes(self.raw[eol + 2 : eol + 2 + chunk_size])
+            if self.raw[eol + 2 + chunk_size : needed] != b"\r\n":
+                raise ValueError("Missing CRLF after HTTP chunk in stream.")
+            del self.raw[:needed]
+            self.body.extend(payload)
+            progressed = True
+        return progressed
+
+    def fill_body(self, min_bytes: int | None = None, *, needle: bytes | None = None) -> None:
+        while True:
+            if self.chunked:
+                self._decode_available_chunks()
+            has_len = min_bytes is not None and len(self.body) >= min_bytes
+            has_needle = needle is not None and needle in self.body
+            if (min_bytes is None or has_len) and (needle is None or has_needle):
+                return
+            if self.eof:
+                raise ValueError("MJPEG stream ended before expected frame data.")
+            self._recv_more()
+            if not self.chunked:
+                self.body.extend(self.raw)
+                self.raw.clear()
+            if len(self.body) > self._max_bytes:
+                raise ValueError("MJPEG stream buffer exceeded safety bound.")
+
+
+def _read_stream_frames(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    min_frames: int = 2,
+    timeout_s: float = 10.0,
+    max_jpeg_bytes: int = MAX_JPEG_BYTES,
+    expected_size: tuple[int, int] | None = EXPECTED_QVGA_SIZE,
+) -> list[tuple[int, int]]:
+    """Connect to the MJPEG stream and verify at least min_frames valid JPEG parts."""
+    deadline = time.monotonic() + timeout_s
+    verified_dims: list[tuple[int, int]] = []
+    with socket.create_connection((host, port), timeout=timeout_s) as sock:
+        sock.settimeout(timeout_s)
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Connection: close\r\n"
+            "Accept: multipart/x-mixed-replace, image/jpeg\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+
+        reader = _SocketStreamReader(sock, deadline=deadline, timeout_s=timeout_s, max_bytes=max_jpeg_bytes * 4)
+        status_code, headers = reader.read_http_head()
+        if status_code != 200:
+            raise ValueError(f"MJPEG stream returned HTTP {status_code}")
+
+        boundary = _extract_boundary(headers.get("content-type", ""))
+        delimiter = b"--" + boundary
+        buf = reader.body
+
+        for _ in range(min_frames):
+            reader.fill_body(needle=delimiter)
+            idx = buf.find(delimiter)
+            after = idx + len(delimiter)
+            reader.fill_body(min_bytes=after + 2)
+            if buf[after : after + 2] == b"\r\n":
+                del buf[: after + 2]
+            elif buf[after : after + 1] == b"\n":
+                del buf[: after + 1]
+            else:
+                raise ValueError("Malformed MJPEG boundary delimiter.")
+
+            reader.fill_body(needle=b"\r\n\r\n")
+            part_head_end = buf.find(b"\r\n\r\n")
+            part_lines = bytes(buf[:part_head_end]).split(b"\r\n")
+            del buf[: part_head_end + 4]
+
+            part_headers: dict[str, str] = {}
+            for line in part_lines:
+                k, sep, v = line.partition(b":")
+                if sep:
+                    part_headers[k.decode("ascii", errors="replace").strip().lower()] = v.decode(
+                        "ascii", errors="replace"
+                    ).strip()
+            part_type = part_headers.get("content-type", "").split(";")[0].strip().lower()
+            if part_type != "image/jpeg":
+                raise ValueError(f"Unsupported MJPEG part Content-Type: {part_type!r}")
+
+            if "content-length" in part_headers:
+                length = int(part_headers["content-length"])
+                if length <= 0 or length > max_jpeg_bytes:
+                    raise ValueError(f"Invalid MJPEG part Content-Length: {length}")
+                reader.fill_body(min_bytes=length)
+                frame = bytes(buf[:length])
+                del buf[:length]
+            else:
+                crlf_delim = b"\r\n" + delimiter
+                reader.fill_body(needle=crlf_delim)
+                end_idx = buf.find(crlf_delim)
+                frame = bytes(buf[:end_idx])
+                del buf[: end_idx + 2]
+
+            verified_dims.append(
+                decode_and_verify_jpeg(frame, max_bytes=max_jpeg_bytes, expected_size=expected_size)
+            )
+
+    return verified_dims
+
+
+async def _verify_backend_link_async(stream_url: str, capture_url: str) -> tuple[int, int]:
+    repo_str = str(REPO_ROOT)
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    from backend.app.esp32_http_camera import Esp32HttpCameraLink, parse_robot_camera_url
+    from backend.app.simulation import BLE_TERMINAL_CAMERA_PROFILE_NAME, load_simulation
+
+    sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert sim is not None
+    parse_robot_camera_url(capture_url)
+    stream_target = parse_robot_camera_url(stream_url)
+    link = Esp32HttpCameraLink(
+        sim.profile,
+        stream_target,
+        time.monotonic,
+        lambda: int(time.time() * 1000),
+        max_jpeg_bytes=MAX_JPEG_BYTES,
+    )
+    try:
+        cap = await link.capture()
+        return cap.width, cap.height
+    finally:
+        await link.close()
+
+
+def verify_backend_camera_link(stream_url: str, capture_url: str) -> tuple[int, int]:
+    """Verify compatibility with backend.app.esp32_http_camera.Esp32HttpCameraLink."""
+    return asyncio.run(_verify_backend_link_async(stream_url, capture_url))
+
+
+def _retry_step(label: str, fn: Callable[[], _T], errors: list[str], *, attempts: int = 3) -> _T | None:
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt == attempts - 1:
+                errors.append(f"{label}: {exc}")
+            else:
+                time.sleep(0.3)
+    return None
+
+
+def validate_camera_endpoints(
+    ip_address: str,
+    *,
+    http_port: int = 80,
+    stream_port: int = 81,
+    logger: DiagnosticLogger | None = None,
+    timeout_s: float = 8.0,
+    expected_size: tuple[int, int] | None = EXPECTED_QVGA_SIZE,
+) -> EndpointValidationResult:
+    """Validate /, /capture, :81/stream, and backend Esp32HttpCameraLink compatibility."""
+    errors: list[str] = []
+    capture_url = (
+        f"http://{ip_address}/capture" if http_port == 80 else f"http://{ip_address}:{http_port}/capture"
+    )
+    stream_url = f"http://{ip_address}:{stream_port}/stream"
+
+    def check_index() -> bool:
+        status, headers, body = _http_get_direct(ip_address, http_port, "/", timeout_s=timeout_s)
+        ctype = headers.get("content-type", "").lower()
+        html = body.decode("utf-8", errors="replace")
+        if status != 200:
+            raise ValueError(f"GET / returned HTTP {status}")
+        if "text/html" not in ctype:
+            raise ValueError(f"GET / returned unexpected Content-Type {ctype!r}")
+        if ":81/stream" not in html or "/capture" not in html:
+            raise ValueError("GET / HTML preview is missing expected :81/stream or /capture references.")
+        return True
+
+    def check_capture() -> tuple[int, tuple[int, int]]:
+        status, headers, body = _http_get_direct(ip_address, http_port, "/capture", timeout_s=timeout_s)
+        ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+        if status != 200:
+            raise ValueError(f"GET /capture returned HTTP {status}")
+        if ctype != "image/jpeg":
+            raise ValueError(f"GET /capture returned Content-Type {ctype!r}")
+        if "content-length" not in headers:
+            raise ValueError("GET /capture missing Content-Length header.")
+        dims = decode_and_verify_jpeg(body, max_bytes=MAX_JPEG_BYTES, expected_size=expected_size)
+        return len(body), dims
+
+    index_ok = bool(_retry_step("GET /", check_index, errors))
+    capture_res = _retry_step("GET /capture", check_capture, errors)
+    capture_ok = capture_res is not None
+    capture_size = capture_res[0] if capture_res is not None else None
+    capture_dims = capture_res[1] if capture_res is not None else None
+
+    dims_list = _retry_step(
+        f"GET :{stream_port}/stream",
+        lambda: _read_stream_frames(
+            ip_address, stream_port, "/stream", min_frames=2, timeout_s=timeout_s, expected_size=expected_size
+        ),
+        errors,
+    )
+    stream_frames = len(dims_list) if dims_list is not None else 0
+    stream_ok = stream_frames >= 2
+
+    backend_dims: tuple[int, int] | None = None
+    backend_ok = False
+    if stream_ok or capture_ok:
+        try:
+            backend_dims = verify_backend_camera_link(stream_url, capture_url)
+            backend_ok = True
+        except Exception as exc:
+            errors.append(f"Esp32HttpCameraLink: {exc}")
+
+    passed = index_ok and capture_ok and stream_ok and backend_ok
+    result = EndpointValidationResult(
+        passed=passed,
+        ip_address=ip_address,
+        index_ok=index_ok,
+        capture_ok=capture_ok,
+        capture_size_bytes=capture_size,
+        capture_dimensions=capture_dims,
+        stream_ok=stream_ok,
+        stream_frames_verified=stream_frames,
+        backend_link_ok=backend_ok,
+        backend_capture_dimensions=backend_dims,
+        stream_url=stream_url,
+        capture_url=capture_url,
+        errors=errors,
+    )
+    if logger is not None:
+        logger.log(
+            "endpoint_http",
+            "validated" if passed else "failed",
+            "Live HTTP/MJPEG and backend link validation complete.",
+            level="INFO" if passed else "ERROR",
+            details=result.to_dict(),
+        )
+    return result
