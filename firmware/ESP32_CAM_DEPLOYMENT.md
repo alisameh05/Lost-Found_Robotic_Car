@@ -1,0 +1,81 @@
+# ESP32-CAM Autonomous Deployment Guide
+
+One-command Windows deployment, serial/hardware diagnostics, verified flashing, post-upload reset, and live HTTP/MJPEG validation for [`esp32_cam_serial_terminal.ino`](esp32_cam_serial_terminal/esp32_cam_serial_terminal.ino) on the AI Thinker ESP32-CAM (RHYX / GC2145 or OV2640) mounted on an ESP32-CAM-MB (CH340) USB programmer shield.
+
+> **Scope & Profile Note:** This workflow deploys the self-contained HTTP/MJPEG sketch under the unqualified `ble-terminal-camera-v1` (`evidence_kind: "Fixture"`) profile for `./launch.ps1 -BluetoothTerminal -RobotCameraUrl ...`. It does **not** touch `firmware/esp32_camera/*` (Phase 07 authenticated v1 firmware) or Arduino Uno firmware.
+
+## Quick Start
+
+```powershell
+# 1. Non-destructive serial & hardware diagnostics (no flash writes)
+.\firmware\flash-esp32-cam.ps1 -DiagnoseOnly
+
+# 2. Compile-only verification (no board required; uses safe placeholders if credentials omitted)
+.\firmware\flash-esp32-cam.ps1 -CompileOnly
+
+# 3. Full autonomous compile, flash, verify, reset, boot monitor & HTTP/MJPEG validation
+$env:LAF_ESP32_WIFI_SSID = "<your-2.4GHz-ssid>"
+$env:LAF_ESP32_WIFI_PASSWORD = "<your-wpa2-password>"
+.\firmware\flash-esp32-cam.ps1
+```
+
+You can also store credentials in an external JSON file outside the Git repository (`{"ssid": "...", "password": "..."}`) and pass `-WifiConfigPath C:\path\outside\repo\wifi.json`, or pass `-WifiSsid` / `-WifiPassword` (which are transferred via transient environment variables and scrubbed from logs and reports).
+
+## Parameters
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `-Port <COMx>` | Auto-detect CH340 | Explicit serial port override (e.g. `COM5`). |
+| `-UploadSpeed <int>` | `115200` | Baud rate (`57600`, `115200`, `256000`, `460800`, `512000`, `921600`) with automatic step-down fallback (`-> 115200 -> 57600`). |
+| `-DiagnoseOnly` | Off | Runs toolchain, CH340 PnP/driver, port-lock, passive UART0 sniff, and software bootloader probe without writing flash. |
+| `-CompileOnly` | Off | Compiles staged sketch for `esp32:esp32:esp32cam` outside Git and verifies `flash_args` offsets/SHA-256. |
+| `-SkipValidate` | Off | Flashes, verifies, and monitors boot/camera init without requiring Wi-Fi/HTTP probing. |
+| `-WifiSsid <string>` | Env / external / local | Wi-Fi SSID (never committed or logged). |
+| `-WifiPassword <string\|SecureString>` | Env / external / local | Wi-Fi password (redacted from all logs and reports). |
+| `-WifiConfigPath <path>` | None | External JSON credential file outside the Git repo. |
+| `-ManualBootloaderFallback` | Off | Prompts for minimal `IO0` + `RST` press **only** after all software DTR/RTS reset strategies are exhausted. |
+| `-LogDir <path>` | `%LOCALAPPDATA%\LostAndFound\esp32-cam-deploy\logs\<utc>` | Structured JSONL (`events.jsonl`), text (`deploy.log`), and raw artifact logs. |
+| `-JsonReport <path>` | `<LogDir>\report.json` | Machine-readable redacted deployment summary. |
+| `-BootTimeoutSeconds <int>` | `25` | Maximum UART0 boot-monitoring window at `115200` baud. |
+| `-AllowFullErase` / `-ConfirmFullErase` | Off | Explicit two-flag opt-in required before `erase-flash` is ever permitted. |
+
+## Exit Codes
+
+| Exit Code | Classification | Meaning & Operator Action |
+| --- | --- | --- |
+| `0` | `SUCCESS` | All requested stages passed; launch command printed when validated. |
+| `10` | `ENV_MISSING` | Missing `arduino-cli`, `esp32:esp32:esp32cam` core, `esptool`, Python/`pyserial`, or sketch file. |
+| `11` | `PORT_NOT_FOUND_OR_AMBIGUOUS` | No active CH340/COM port or multiple ports found without `-Port`. Check USB data cable. |
+| `12` | `PORT_LOCKED` | Port is held open by Arduino IDE Serial Monitor or another serial app. Close the conflicting app. |
+| `13` | `COMPILE_FAILED` | Sketch compilation, credential staging, board option check, or `flash_args` check failed. Inspect `compile.log`. |
+| `14` | `BOOTLOADER_BLOCKED` | All software DTR/RTS strategies (`default-reset`, `esptool.cfg`, `pyserial`, `57600 --no-stub`) produced no ROM sync on an openable CH340 port. |
+| `15` | `FLASH_OR_VERIFY_FAILED` | `write-flash` or `verify-flash` failed after baud step-down and retries. Inspect `esptool` trace logs. |
+| `16` | `BOOT_OR_POWER_FAULT` | Brownout (`Brownout detector was triggered`), watchdog/panic loop, or chip stuck in `waiting for download`. Use a stable `>= 1 A` 5 V supply. |
+| `17` | `CAMERA_INIT_FAILED` | Camera failed initialization (`0x106`, `0x105`, etc.) or PSRAM/JPEG buffer allocation failed. Check ribbon seating and RGB565 config. |
+| `18` | `NETWORK_OR_ENDPOINT_FAILED` | Wi-Fi IP timeout or `/`, `/capture`, `:81/stream`, or `Esp32HttpCameraLink` validation failure. |
+| `19` | `SAFETY_ABORT` | Refused unconfirmed full-flash erase or unsafe in-repo log/config path. |
+
+## Hardware & Driver Limitations (AI Thinker ESP32-CAM + ESP32-CAM-MB)
+
+The presence of a WCH CH340 USB-UART bridge does **not** guarantee functional software auto-reset:
+
+1. **PCB `GND/R` Pin Revision:** Some AI Thinker ESP32-CAM boards tie the bottom-row `GND/R` header pin directly to `GND` instead of `EN/RST`, or low-cost ESP32-CAM-MB boards omit the dual-transistor DTR/RTS auto-reset circuit or use a `0.1 uF` `EN` capacitor.
+2. **Windows 11 CH340 Driver `3.9.2024.9`:** WCH `ch341ser.inf` (`3.8+`/`3.9`) has documented `SetCommState`/DTR-RTS quirks on Windows 11 with certain boards/clones. The tool logs the exact signed driver version and warns without auto-installing third-party drivers; if needed, obtain an official driver package directly from WCH (`wch-ic.com`).
+3. **Evidence-Based Blocking:** When software DTR/RTS toggles (`esptool default-reset`, `esptool.cfg` prolonged timings, direct `pyserial` DTR/RTS pulses, and `57600 --no-stub`) yield `0` UART0 ROM bytes on an openable CH340 port, the tool classifies auto-reset as **blocked by hardware** (exit `14`). Re-run with `-ManualBootloaderFallback` (hold `IO0` LOW, tap `RST`, release `IO0`) to flash via `esptool --before no-reset`.
+4. **Power Safety:** Never apply `12 V` to the ESP32-CAM or ESP32-CAM-MB (`5 V` regulated input / `3.3 V` logic only). Wi-Fi TX spikes exceed `350 mA`; use a dedicated `>= 1 A` `5 V` supply if brownout resets occur.
+
+## Safety Guarantees
+
+- Credentials are injected only into a temporary staged sketch directory outside Git and deleted in a `finally` block.
+- Wi-Fi passwords and SSIDs are redacted from `events.jsonl`, `deploy.log`, `compile.log`, `report.json`, and console output.
+- Full-flash erasure (`erase-flash` / `-e`) is never executed unless both `-AllowFullErase` and `-ConfirmFullErase` are passed.
+- Passive UART0 monitoring always sets `dtr = False` and `rts = False` **before** calling `serial.open()` to prevent unintended Win32 `SetCommState` resets.
+
+## Verified Hardware Bench Record (2026-12-04)
+
+- **Target Host & Toolchain:** Windows 11 Pro (`10.0.26300`), PowerShell `5.1` & `7.7.0`, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).
+- **Detected Port & Driver:** `COM5` (`USB-SERIAL CH340 (COM5)`, `USB\VID_1A86&PID_7523\5&5E7D000&0&5`, `Status=OK`, `ConfigManagerErrorCode=0`); signed WCH driver `ch341ser.inf` (`oem115.inf`, `wch.cn`, `3.9.2024.9`).
+- **Compilation (`esp32:esp32:esp32cam`):** `-CompileOnly` and full staged build both succeeded cleanly outside Git (`1,056,224` / `3,145,728` max bytes, `dio`, `80m`, `4MB`, `-DBOARD_HAS_PSRAM`, AI Thinker GPIO pins verified, `0x1000` / `0x8000` / `0xe000` / `0x10000` segments extracted from `flash_args`, app SHA-256 `1287be6ab5685b130f17031df2d0da6fa849d21d0541a8878154f77497d0c594`, zero credentials logged).
+- **Software Bootloader Entry Status (Blocked by Hardware):** Across passive UART0 sniff (`0` bytes), `esptool default-reset`, four `esptool.cfg` `custom_reset_sequence` / `reset_delay` profiles (`0.25s`, `0.50s`, `1.00s`, `both_assert`), four direct `pyserial` DTR/RTS pulse sequences at `115200`/`74880`/`9600` baud, and `esptool --baud 57600 --no-stub --trace`, `COM5` transmitted `46`-byte `SYNC (0x08)` frames and received `0` UART0 ROM bytes (`No serial data received`, exit `14` `BOOTLOADER_BLOCKED`).
+- **Unperformed Hardware Stages (Blocked on Auto-Reset / Physical `IO0`+`RST`):** Live `write-flash`, `verify-flash`, post-upload reset, boot-log camera init (`0x2145`), and live device Wi-Fi HTTP/MJPEG probing could not execute autonomously over USB without physical `IO0`+`RST` button actuation (`-ManualBootloaderFallback`) or a board/shield with wired `EN` auto-reset (`GND/R` -> `EN`).
+

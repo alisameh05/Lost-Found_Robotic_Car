@@ -4,7 +4,18 @@ Self-contained Arduino IDE sketch for the AI Thinker ESP32-CAM (RHYX / GC2145 an
 
 > **Note:** This sketch provides live local HTTP/MJPEG video under the unqualified `ble-terminal-camera-v1` (`evidence_kind: "Fixture"`) profile. It does **not** establish SM-2 or SM-4 Device qualification.
 
-## Arduino IDE Board Settings
+## Automated One-Command Deployment (Recommended on Windows)
+
+Use [`firmware/flash-esp32-cam.ps1`](../flash-esp32-cam.ps1) for automated CH340/COM discovery, serial diagnostics, credential-safe external compilation, bootloader entry, verified flashing (`verify-flash`), post-upload boot monitoring, and live HTTP/MJPEG endpoint verification:
+
+```powershell
+.\firmware\flash-esp32-cam.ps1 -DiagnoseOnly
+.\firmware\flash-esp32-cam.ps1
+```
+
+See [ESP32_CAM_DEPLOYMENT.md](../ESP32_CAM_DEPLOYMENT.md) for parameters, exit codes, `-ManualBootloaderFallback`, and hardware auto-reset diagnostics.
+
+## Arduino IDE Board Settings (Manual Alternative)
 
 1. Open [esp32_cam_serial_terminal.ino](esp32_cam_serial_terminal.ino) in Arduino IDE.
 2. Edit `WIFI_SSID` and `WIFI_PASSWORD` at the top of the sketch (do not commit real credentials).
