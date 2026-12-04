@@ -1,4 +1,4 @@
-"""Structured JSONL/text diagnostics, secret redaction, and exit codes."""
+"""Structured JSONL/text diagnostics, secret redaction, shared esptool runner, and exit codes."""
 
 from __future__ import annotations
 
@@ -9,10 +9,12 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
+
+CommandRunner = Callable[[Sequence[str], dict[str, str] | None, float], subprocess.CompletedProcess[str]]
 
 
 class ExitCode(IntEnum):
@@ -39,8 +41,17 @@ PLACEHOLDER_VALUES = frozenset({
     "fixture-only",
 })
 
-SKETCH_DEFINE_SSID_RE = re.compile(r'(#define\s+WIFI_SSID\s+")([^"]*)(")')
-SKETCH_DEFINE_PASS_RE = re.compile(r'(#define\s+WIFI_PASSWORD\s+")([^"]*)(")')
+PORT_LOCK_TOKENS = (
+    "access is denied",
+    "permissionerror",
+    "could not open port",
+    "port is busy",
+    "resource busy",
+    "in use",
+)
+
+DEFINE_SSID_RE = re.compile(r'(#define\s+WIFI_SSID\s+")([^"]*)(")')
+DEFINE_PASS_RE = re.compile(r'(#define\s+WIFI_PASSWORD\s+")([^"]*)(")')
 _DEFINE_SECRET_RE = re.compile(
     r'(#define\s+WIFI_(?:SSID|PASSWORD)\s+")([^"]*)(")',
     re.IGNORECASE,
@@ -53,15 +64,62 @@ _JSON_SECRET_RE = re.compile(
     r'("(?:wifi_ssid|wifi_password|ssid|password)"\s*:\s*")([^"]*)(")',
     re.IGNORECASE,
 )
-PORT_LOCK_MARKERS = (
-    "access is denied",
-    "permissionerror",
-    "could not open port",
-    "port is busy",
-    "resource busy",
-    "in use by another process",
-    "in use",
-)
+
+
+def default_command_runner(
+    cmd: Sequence[str],
+    env: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a subprocess and capture UTF-8 output safely."""
+    return subprocess.run(
+        list(cmd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_with_esptool_cfg(
+    cmd: Sequence[str],
+    *,
+    cfg_content: str | None = None,
+    runner: CommandRunner = default_command_runner,
+    timeout: float = 20.0,
+) -> tuple[list[str], int, str]:
+    """Run an esptool/upload command with optional temporary ESPTOOL_CFGFILE and timeout safety."""
+    cmd_list = list(cmd)
+    env = dict(os.environ)
+    cfg_path: Path | None = None
+    try:
+        if cfg_content is not None:
+            fd, raw_path = tempfile.mkstemp(prefix="esp32_esptool_", suffix=".cfg")
+            cfg_path = Path(raw_path)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(cfg_content)
+            env["ESPTOOL_CFGFILE"] = str(cfg_path)
+        res = runner(cmd_list, env, timeout)
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        return cmd_list, res.returncode, combined
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+        return cmd_list, 124, f"Command timed out after {timeout}s.\n{out}\n{err}".strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return cmd_list, 127, f"Subprocess execution failed: {exc}"
+    finally:
+        if cfg_path is not None:
+            cfg_path.unlink(missing_ok=True)
+
+
+def is_port_lock_message(text: str) -> bool:
+    """Return True when an error string indicates a locked or access-denied serial port."""
+    lower = text.lower()
+    return any(token in lower for token in PORT_LOCK_TOKENS)
 
 
 class SecretRedactor:
@@ -108,7 +166,7 @@ class SecretRedactor:
 def default_log_dir() -> Path:
     """Compute a timestamped log directory outside the Git repository."""
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
     return base / "LostAndFound" / "esp32-cam-deploy" / "logs" / stamp
 
 
@@ -134,7 +192,7 @@ class DiagnosticLogger:
     ) -> dict[str, Any]:
         """Record one structured diagnostic event to JSONL and text logs."""
         entry: dict[str, Any] = {
-            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "timestamp_utc": datetime.now(UTC).isoformat(),
             "level": level,
             "stage": stage,
             "event": event,
@@ -215,49 +273,10 @@ def write_json_report(path: Path, report: DeployReport, redactor: SecretRedactor
     return path
 
 
-def is_port_lock_error(error: BaseException | str) -> bool:
-    """Return True when an exception or tool output indicates a locked serial port."""
-    if isinstance(error, PermissionError):
-        return True
-    lower = str(error).lower()
-    return any(token in lower for token in PORT_LOCK_MARKERS)
-
-
-def run_with_esptool_cfg(
-    cmd: Sequence[str],
-    runner: Callable[[Sequence[str], dict[str, str] | None, float], subprocess.CompletedProcess[str]],
-    *,
-    cfg_content: str | None = None,
-    timeout: float = 20.0,
-) -> subprocess.CompletedProcess[str]:
-    """Run an esptool/upload command with optional temporary ESPTOOL_CFGFILE and timeout guards."""
-    env = dict(os.environ)
-    cfg_path: Path | None = None
-    try:
-        if cfg_content is not None:
-            fd, raw_path = tempfile.mkstemp(prefix="esp32_esptool_", suffix=".cfg")
-            cfg_path = Path(raw_path)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(cfg_content)
-            env["ESPTOOL_CFGFILE"] = str(cfg_path)
-        return runner(list(cmd), env, timeout)
-    except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-        return subprocess.CompletedProcess(
-            list(cmd), 124, stdout=out, stderr=f"Timed out after {timeout}s.\n{err}".strip()
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return subprocess.CompletedProcess(list(cmd), 127, stdout="", stderr=str(exc))
-    finally:
-        if cfg_path is not None:
-            cfg_path.unlink(missing_ok=True)
-
-
 def classify_esptool_failure(output: str, exit_code: int) -> tuple[ExitCode, str]:
     """Classify an esptool / serial upload failure into a deterministic exit code and reason."""
     lower = output.lower()
-    if is_port_lock_error(lower):
+    if is_port_lock_message(lower):
         return (
             ExitCode.PORT_LOCKED,
             "Serial port access denied or held open by another process.",

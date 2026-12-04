@@ -6,8 +6,14 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .compiler import BuildArtifact
-from .diagnostics import DiagnosticLogger, ExitCode, classify_esptool_failure, run_with_esptool_cfg
-from .discovery import CommandRunner, default_command_runner
+from .diagnostics import (
+    CommandRunner,
+    DiagnosticLogger,
+    ExitCode,
+    classify_esptool_failure,
+    default_command_runner,
+    run_with_esptool_cfg,
+)
 
 VALID_UPLOAD_SPEEDS = (57600, 115200, 256000, 460800, 512000, 921600)
 MAX_TOTAL_FLASH_ATTEMPTS = 6
@@ -109,8 +115,9 @@ def flash_and_verify(
             "no-reset-stub",
             "erase-flash",
         ]
-        res = run_with_esptool_cfg(erase_cmd, runner, cfg_content=esptool_cfg_content, timeout=60.0)
-        rc, out = res.returncode, ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        _, rc, out = run_with_esptool_cfg(
+            erase_cmd, cfg_content=esptool_cfg_content, runner=runner, timeout=60.0
+        )
         logger.write_artifact_log("esptool-erase-flash.log", out)
         attempts.append(FlashAttempt("erase-flash", baud_ladder[0], before_mode, rc, rc == 0, False, out[:600]))
         if rc != 0:
@@ -149,8 +156,9 @@ def flash_and_verify(
                 write_cmd.append("--trace")
             write_cmd.extend(["write-flash", "-z", *common_flash_flags, *seg_args])
 
-            res = run_with_esptool_cfg(write_cmd, runner, cfg_content=esptool_cfg_content, timeout=180.0)
-            rc, out = res.returncode, ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+            _, rc, out = run_with_esptool_cfg(
+                write_cmd, cfg_content=esptool_cfg_content, runner=runner, timeout=180.0
+            )
             logger.write_artifact_log(f"flash-write-attempt-{attempt_num}.log", out)
             attempts.append(
                 FlashAttempt("write-flash", baud, current_before, rc, rc == 0, trace, out[:600])
@@ -186,8 +194,9 @@ def flash_and_verify(
                 *common_flash_flags,
                 *seg_args,
             ]
-            v_res = run_with_esptool_cfg(verify_cmd, runner, cfg_content=esptool_cfg_content, timeout=120.0)
-            v_rc, v_out = v_res.returncode, ((v_res.stdout or "") + "\n" + (v_res.stderr or "")).strip()
+            _, v_rc, v_out = run_with_esptool_cfg(
+                verify_cmd, cfg_content=esptool_cfg_content, runner=runner, timeout=120.0
+            )
             logger.write_artifact_log(f"flash-verify-attempt-{attempt_num}.log", v_out)
             attempts.append(
                 FlashAttempt("verify-flash", baud, "no-reset", v_rc, v_rc == 0, False, v_out[:600])
@@ -222,10 +231,11 @@ def flash_and_verify(
             "--input-dir",
             build.build_path,
         ]
-        cli_res = run_with_esptool_cfg(cli_cmd, runner, cfg_content=None, timeout=180.0)
-        cli_rc, cli_out = cli_res.returncode, ((cli_res.stdout or "") + "\n" + (cli_res.stderr or "")).strip()
+        _, cli_rc, cli_out = run_with_esptool_cfg(cli_cmd, cfg_content=None, runner=runner, timeout=180.0)
         logger.write_artifact_log("flash-arduino-cli-upload.log", cli_out)
-        attempts.append(FlashAttempt("arduino-cli-upload", baud_ladder[0], "default-reset", cli_rc, cli_rc == 0, False, cli_out[:600]))
+        attempts.append(
+            FlashAttempt("arduino-cli-upload", baud_ladder[0], "default-reset", cli_rc, cli_rc == 0, False, cli_out[:600])
+        )
         if cli_rc == 0:
             uploaded = True
             verify_cmd = [
@@ -244,10 +254,13 @@ def flash_and_verify(
                 *common_flash_flags,
                 *seg_args,
             ]
-            v_res = run_with_esptool_cfg(verify_cmd, runner, cfg_content=esptool_cfg_content, timeout=120.0)
-            v_rc, v_out = v_res.returncode, ((v_res.stdout or "") + "\n" + (v_res.stderr or "")).strip()
+            _, v_rc, v_out = run_with_esptool_cfg(
+                verify_cmd, cfg_content=esptool_cfg_content, runner=runner, timeout=120.0
+            )
             logger.write_artifact_log("flash-verify-after-cli.log", v_out)
-            attempts.append(FlashAttempt("verify-flash", 115200, "default-reset", v_rc, v_rc == 0, False, v_out[:600]))
+            attempts.append(
+                FlashAttempt("verify-flash", 115200, "default-reset", v_rc, v_rc == 0, False, v_out[:600])
+            )
             if v_rc == 0:
                 return FlashResult(True, True, 115200, ExitCode.SUCCESS, None, attempts)
             last_code, last_error = classify_esptool_failure(v_out, v_rc)

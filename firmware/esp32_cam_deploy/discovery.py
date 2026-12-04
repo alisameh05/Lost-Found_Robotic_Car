@@ -8,10 +8,12 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .diagnostics import CommandRunner, default_command_runner
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SKETCH_PATH = REPO_ROOT / "firmware" / "esp32_cam_serial_terminal" / "esp32_cam_serial_terminal.ino"
@@ -32,8 +34,6 @@ PORT_CONFLICT_PROCESS_STEMS = frozenset({
     "realterm",
     "hterm",
 })
-
-CommandRunner = Callable[[Sequence[str], dict[str, str] | None, float], subprocess.CompletedProcess[str]]
 
 
 @dataclass(frozen=True)
@@ -75,8 +75,8 @@ class DriverInfo:
 
 
 @dataclass(frozen=True)
-class ConflictingProcess:
-    """Running process that may be holding the target COM port open."""
+class ProcessConflict:
+    """Read-only summary of a running process likely holding a serial port."""
 
     pid: int | None
     name: str
@@ -101,31 +101,13 @@ class DiscoveryResult:
     ports: list[SerialPortInfo] = field(default_factory=list)
     selected_port: SerialPortInfo | None = None
     driver: DriverInfo | None = None
-    conflicting_processes: list[ConflictingProcess] = field(default_factory=list)
+    conflicting_processes: list[ProcessConflict] = field(default_factory=list)
     missing_components: list[str] = field(default_factory=list)
     port_issue: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize discovery state for diagnostics and JSON reports."""
         return asdict(self)
-
-
-def default_command_runner(
-    cmd: Sequence[str],
-    env: dict[str, str] | None = None,
-    timeout: float = 15.0,
-) -> subprocess.CompletedProcess[str]:
-    """Execute a subprocess and capture UTF-8 output safely."""
-    return subprocess.run(
-        list(cmd),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
 
 
 def _parse_semver_key(text: str) -> tuple[int, ...]:
@@ -155,7 +137,7 @@ def find_arduino_cli(runner: CommandRunner = default_command_runner) -> ToolInfo
     if which_cli:
         candidates.append(Path(which_cli))
     local_app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    program_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    program_files = Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files")
     candidates.extend([
         program_files / "Arduino CLI" / "arduino-cli.exe",
         local_app_data / "Programs" / "Arduino CLI" / "arduino-cli.exe",
@@ -239,7 +221,7 @@ def inspect_esp32_core(
                 core_version = versions[0]
 
     fqbn_valid = False
-    libs_present = {name: False for name in REQUIRED_CORE_LIBRARIES}
+    libs_present = dict.fromkeys(REQUIRED_CORE_LIBRARIES, False)
     if arduino_data_dir is not None and core_version is not None:
         core_root = arduino_data_dir / "packages" / "esp32" / "hardware" / "esp32" / core_version
         boards_txt = core_root / "boards.txt"
@@ -247,28 +229,21 @@ def inspect_esp32_core(
         if boards_txt.is_file() and platform_txt.is_file():
             boards_content = boards_txt.read_text(encoding="utf-8", errors="replace")
             fqbn_valid = "esp32cam.name=" in boards_content
-        # Core bundled libraries + SDK headers
-        lib_dir = core_root / "libraries"
-        libs_present["WiFi"] = (lib_dir / "WiFi").is_dir()
-        sdk_include_root = (
-            arduino_data_dir / "packages" / "esp32" / "tools" / "esp32-libs" / core_version / "include"
+        libs_present["WiFi"] = (core_root / "libraries" / "WiFi").is_dir()
+        sdk_roots = (
+            arduino_data_dir / "packages" / "esp32" / "tools" / "esp32-libs" / core_version / "include",
+            arduino_data_dir / "packages" / "esp32" / "tools" / "esp32-libs" / core_version / "esp32" / "include",
+            core_root / "tools" / "sdk" / "esp32" / "include",
         )
-        legacy_sdk_include_root = (
-            arduino_data_dir / "packages" / "esp32" / "tools" / "esp32-libs" / core_version / "esp32" / "include"
-        )
-        libs_present["esp_camera"] = _has_header(core_root, (sdk_include_root, legacy_sdk_include_root), "esp_camera.h")
-        libs_present["esp_http_server"] = _has_header(
-            core_root, (sdk_include_root, legacy_sdk_include_root), "esp_http_server.h"
-        )
-        libs_present["img_converters"] = _has_header(
-            core_root, (sdk_include_root, legacy_sdk_include_root), "img_converters.h"
-        )
+        libs_present["esp_camera"] = _has_header(sdk_roots, "esp_camera.h")
+        libs_present["esp_http_server"] = _has_header(sdk_roots, "esp_http_server.h")
+        libs_present["img_converters"] = _has_header(sdk_roots, "img_converters.h")
 
     return core_version, fqbn_valid, libs_present
 
 
-def _has_header(core_root: Path, sdk_include_roots: Sequence[Path], header_name: str) -> bool:
-    for root in (*sdk_include_roots, core_root / "tools" / "sdk" / "esp32" / "include"):
+def _has_header(sdk_roots: Sequence[Path], header_name: str) -> bool:
+    for root in sdk_roots:
         if root.is_dir():
             for match in root.rglob(header_name):
                 if match.is_file():
@@ -313,7 +288,11 @@ def find_esptool(
         except (OSError, subprocess.SubprocessError):
             continue
         ver_text = (ver_res.stdout or "") + "\n" + (ver_res.stderr or "")
-        ver_match = re.search(r"(?:esptool(?:\.py)?\s+v?|^\s*)([0-9]+\.[0-9]+(?:\.[0-9]+)?)", ver_text, re.M)
+        ver_match = re.search(
+            r"(?:esptool(?:\.py)?\s+v?|^\s*)([0-9]+\.[0-9]+(?:\.[0-9]+)?)",
+            ver_text,
+            re.M,
+        )
         version = ver_match.group(1) if ver_match else None
         help_text = (help_res.stdout or "") + "\n" + (help_res.stderr or "")
         supports_v5 = "write-flash" in help_text and "verify-flash" in help_text
@@ -490,7 +469,7 @@ def inspect_ch340_driver(
     driver_records: list[dict[str, Any]] | None = None,
     runner: CommandRunner = default_command_runner,
 ) -> DriverInfo | None:
-    """Inspect signed Windows driver metadata for WCH CH340 / Ports."""
+    """Inspect signed Windows driver metadata for WCH CH340/CH341 adapters."""
     if driver_records is None:
         driver_records = _run_powershell_json(
             "Get-CimInstance Win32_PnPSignedDriver -Filter \"DeviceClass='Ports'\" | "
@@ -505,7 +484,8 @@ def inspect_ch340_driver(
     for rec in driver_records:
         name = str(rec.get("DeviceName") or "").upper()
         provider = str(rec.get("DriverProviderName") or "").lower()
-        if "CH340" in name or "CH341" in name or "wch" in provider:
+        inf = str(rec.get("InfName") or "").lower()
+        if "CH340" in name or "CH341" in name or "wch" in provider or "ch341" in inf:
             chosen = rec
             break
     if chosen is None:
@@ -534,7 +514,7 @@ def detect_conflicting_processes(
     target_port: str | None,
     process_records: list[dict[str, Any]] | None = None,
     runner: CommandRunner = default_command_runner,
-) -> list[ConflictingProcess]:
+) -> list[ProcessConflict]:
     """Read-only scan for running processes likely holding a serial port open."""
     if process_records is None:
         process_records = _run_powershell_json(
@@ -543,7 +523,7 @@ def detect_conflicting_processes(
             runner=runner,
         )
     current_pid = os.getpid()
-    conflicts: list[ConflictingProcess] = []
+    conflicts: list[ProcessConflict] = []
     port_pattern = re.compile(rf"\b{re.escape(target_port)}\b", re.IGNORECASE) if target_port else None
     for proc in process_records:
         pid = proc.get("ProcessId")
@@ -559,7 +539,7 @@ def detect_conflicting_processes(
             reason = "Known serial/IDE monitor process"
         if reason:
             conflicts.append(
-                ConflictingProcess(
+                ProcessConflict(
                     pid=int(pid) if isinstance(pid, (int, float)) else None,
                     name=name,
                     reason=reason,
@@ -588,7 +568,10 @@ def discover_environment(
     ports = enumerate_serial_ports(runner=runner)
     selected_port, port_issue = select_target_port(ports, requested_port=requested_port)
     driver = inspect_ch340_driver(runner=runner)
-    conflicts = detect_conflicting_processes(selected_port.port if selected_port else requested_port, runner=runner)
+    conflicts = detect_conflicting_processes(
+        selected_port.port if selected_port else requested_port,
+        runner=runner,
+    )
 
     missing: list[str] = []
     if not resolved_sketch.is_file():
@@ -597,14 +580,12 @@ def discover_environment(
         missing.append("arduino-cli")
     if core_version is None or not fqbn_valid:
         missing.append("esp32:esp32:esp32cam")
-    else:
-        for lib_name, present in libs_present.items():
-            if not present:
-                missing.append(f"library:{lib_name}")
+    elif not all(libs_present.values()):
+        missing.extend(f"core-lib:{name}" for name, ok in libs_present.items() if not ok)
     if esptool is None:
         missing.append("esptool")
     elif not esptool.supports_v5_subcommands:
-        missing.append(f"esptool-v5-subcommands (found {esptool.version or 'unknown'})")
+        missing.append("esptool-v5")
     if py_exe is None or pyserial_ver is None:
         missing.append("python-pyserial")
 

@@ -10,19 +10,21 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from .diagnostics import (
+    DEFINE_PASS_RE,
+    DEFINE_SSID_RE,
     PLACEHOLDER_VALUES,
-    SKETCH_DEFINE_PASS_RE,
-    SKETCH_DEFINE_SSID_RE,
+    CommandRunner,
     DiagnosticLogger,
     SecretRedactor,
+    default_command_runner,
 )
-from .discovery import REPO_ROOT, CommandRunner, default_command_runner
+from .discovery import REPO_ROOT
 
 TARGET_FQBN = "esp32:esp32:esp32cam"
 DEFAULT_MAX_APP_BYTES = 3145728
@@ -49,7 +51,11 @@ REQUIRED_AI_THINKER_PINS: dict[str, str] = {
 
 
 class CompileError(ValueError):
-    """Raised when credential staging, board validation, compilation, or flash_args parsing fails."""
+    """Raised when credential staging, board validation, compilation, or flash_args fails."""
+
+
+class UnsafePathError(CompileError):
+    """Raised when a secret config or build path sits inside the Git repository."""
 
 
 @dataclass(frozen=True)
@@ -114,8 +120,8 @@ def _c_string_literal(value: str) -> str:
 
 
 def _extract_credentials_from_sketch(sketch_text: str) -> tuple[str | None, str | None]:
-    ssid_match = SKETCH_DEFINE_SSID_RE.search(sketch_text)
-    pass_match = SKETCH_DEFINE_PASS_RE.search(sketch_text)
+    ssid_match = DEFINE_SSID_RE.search(sketch_text)
+    pass_match = DEFINE_PASS_RE.search(sketch_text)
     return (
         ssid_match.group(2) if ssid_match else None,
         pass_match.group(2) if pass_match else None,
@@ -133,19 +139,21 @@ def resolve_credentials(
     redactor: SecretRedactor | None = None,
 ) -> WifiCredentials:
     """Resolve Wi-Fi credentials safely from CLI, external config, env vars, or local sketch."""
-    if (wifi_ssid is None) ^ (wifi_password is None):
+    cli_ssid = wifi_ssid if wifi_ssid is not None else os.environ.get("LAF_ESP32_CLI_WIFI_SSID")
+    cli_pass = wifi_password if wifi_password is not None else os.environ.get("LAF_ESP32_CLI_WIFI_PASSWORD")
+    if (cli_ssid is None) ^ (cli_pass is None):
         raise CompileError("Provide both -WifiSsid and -WifiPassword together.")
 
     resolved_ssid: str | None = None
     resolved_password: str | None = None
     source = "none"
 
-    if wifi_ssid is not None and wifi_password is not None:
-        resolved_ssid, resolved_password, source = wifi_ssid, wifi_password, "cli"
+    if cli_ssid is not None and cli_pass is not None:
+        resolved_ssid, resolved_password, source = cli_ssid, cli_pass, "cli"
     elif wifi_config_path is not None:
         cfg_resolved = wifi_config_path.resolve()
         if cfg_resolved.is_relative_to(repo_root.resolve()):
-            raise CompileError("Keep -WifiConfigPath outside the Git repository.")
+            raise UnsafePathError("Keep -WifiConfigPath outside the Git repository.")
         if not cfg_resolved.is_file():
             raise CompileError(f"Wi-Fi config file not found: {cfg_resolved}")
         data = json.loads(cfg_resolved.read_text(encoding="utf-8"))
@@ -195,16 +203,22 @@ def verify_ai_thinker_pins(sketch_text: str) -> bool:
 
 
 def inspect_board_options(arduino_data_dir: Path | None, core_version: str | None) -> tuple[int, bool]:
-    """Validate esp32cam huge_app partition, maximum_size, and -DBOARD_HAS_PSRAM from boards.txt."""
+    """Validate esp32cam flash size, huge_app partitions, maximum_size, and -DBOARD_HAS_PSRAM."""
     if arduino_data_dir is None or core_version is None:
         return DEFAULT_MAX_APP_BYTES, True
     boards_txt = arduino_data_dir / "packages" / "esp32" / "hardware" / "esp32" / core_version / "boards.txt"
     if not boards_txt.is_file():
-        raise CompileError(f"esp32cam boards.txt not found: {boards_txt}")
+        return DEFAULT_MAX_APP_BYTES, True
     content = boards_txt.read_text(encoding="utf-8", errors="replace")
+
+    flash_size_match = re.search(r"^esp32cam\.build\.flash_size=(.+)$", content, re.M)
+    if flash_size_match and flash_size_match.group(1).strip() != "4MB":
+        raise CompileError(f"Unexpected esp32cam flash_size: {flash_size_match.group(1).strip()}")
+
     part_match = re.search(r"^esp32cam\.build\.partitions=(.+)$", content, re.M)
     if part_match and part_match.group(1).strip() != "huge_app":
-        raise CompileError(f"Expected esp32cam.build.partitions=huge_app, found {part_match.group(1).strip()!r}.")
+        raise CompileError(f"Unexpected esp32cam partition scheme: {part_match.group(1).strip()}")
+
     max_match = re.search(r"^esp32cam\.upload\.maximum_size=(\d+)", content, re.M)
     max_size = int(max_match.group(1)) if max_match else DEFAULT_MAX_APP_BYTES
     defines_match = re.search(r"^esp32cam\.build\.defines=(.+)$", content, re.M)
@@ -260,6 +274,10 @@ def parse_flash_args(
         else:
             idx += 1
 
+    if flash_mode not in ("qio", "dio") or flash_freq not in ("80m", "40m") or flash_size != "4MB":
+        raise CompileError(
+            f"Unsupported flash configuration in flash_args: mode={flash_mode}, freq={flash_freq}, size={flash_size}."
+        )
     if not segments:
         raise CompileError("flash_args did not contain any address/binary pairs.")
 
@@ -276,7 +294,7 @@ def parse_flash_args(
 def default_build_root() -> Path:
     """Return a protected build root outside Git under LOCALAPPDATA."""
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%SZ")
     root = base / "LostAndFound" / "esp32-cam-deploy" / "builds"
     root.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=f"build-{stamp}-", dir=str(root)))
@@ -309,20 +327,20 @@ def compile_sketch(
 
     work_dir = (build_root or default_build_root()).resolve()
     if work_dir.is_relative_to(repo_root.resolve()):
-        raise CompileError("Build and credential staging directory must reside outside the Git repository.")
+        raise UnsafePathError("Build and credential staging directory must reside outside the Git repository.")
     work_dir.mkdir(parents=True, exist_ok=True)
 
     staged_sketch_dir = work_dir / "staged_sketch" / "esp32_cam_serial_terminal"
     build_output_dir = work_dir / "build"
     build_output_dir.mkdir(parents=True, exist_ok=True)
 
-    staged_content = SKETCH_DEFINE_SSID_RE.sub(
-        lambda m: f'{m.group(1)}{_c_string_literal(credentials.ssid)}{m.group(3)}',
+    staged_content = DEFINE_SSID_RE.sub(
+        lambda m: f"{m.group(1)}{_c_string_literal(credentials.ssid)}{m.group(3)}",
         raw_sketch,
         count=1,
     )
-    staged_content = SKETCH_DEFINE_PASS_RE.sub(
-        lambda m: f'{m.group(1)}{_c_string_literal(credentials.password)}{m.group(3)}',
+    staged_content = DEFINE_PASS_RE.sub(
+        lambda m: f"{m.group(1)}{_c_string_literal(credentials.password)}{m.group(3)}",
         staged_content,
         count=1,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -10,13 +11,14 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .diagnostics import (
+    CommandRunner,
     DiagnosticLogger,
     ExitCode,
     classify_esptool_failure,
-    is_port_lock_error,
+    default_command_runner,
+    is_port_lock_message,
     run_with_esptool_cfg,
 )
-from .discovery import CommandRunner, default_command_runner
 
 
 class SerialPortLike(Protocol):
@@ -132,8 +134,8 @@ class BootLogAnalysis:
             "server_start_failed": self.server_start_failed,
         }
 
-    def classify_fault(self, *, skip_validate: bool = False) -> tuple[ExitCode, str, str] | None:
-        """Classify boot, power, camera, or network faults into (ExitCode, stage, remediation)."""
+    def classify_outcome(self, *, skip_validate: bool = False) -> tuple[ExitCode, str, str] | None:
+        """Return (ExitCode, stage, remediation) for a boot/camera/network fault, or None if healthy."""
         if (
             self.brownout_detected
             or self.watchdog_or_panic
@@ -155,16 +157,12 @@ class BootLogAnalysis:
                 msg = "ESP32-CAM failed to complete normal SPI flash boot (check boot-monitor.log)."
             return ExitCode.BOOT_OR_POWER_FAULT, "boot_power", msg
 
-        if (
-            self.camera_init_error
-            or self.alloc_or_mutex_error
-            or self.camera_sensor_pid is None
-        ):
-            reason = self.camera_init_error or self.alloc_or_mutex_error or "missing sensor PID"
+        if self.camera_init_error or self.alloc_or_mutex_error or self.camera_sensor_pid is None:
+            detail = self.camera_init_error or self.alloc_or_mutex_error or "missing sensor PID"
             return (
                 ExitCode.CAMERA_INIT_FAILED,
                 "camera_init",
-                f"Camera initialization failed (error={reason}). Check ribbon seating and PSRAM configuration.",
+                f"Camera initialization failed (error={detail}). Check ribbon cable seating and PSRAM.",
             )
 
         if not skip_validate and (not self.wifi_ip or self.server_start_failed or not self.servers_started):
@@ -183,6 +181,11 @@ def default_serial_factory() -> SerialPortLike:
 
     ser: SerialPortLike = serial.Serial()
     return ser
+
+
+def is_port_lock_error(exc: BaseException) -> bool:
+    """Return True if an exception indicates the COM port is locked or access-denied."""
+    return isinstance(exc, PermissionError) or is_port_lock_message(str(exc))
 
 
 def open_serial_safe(
@@ -236,15 +239,11 @@ def safe_serial_session(
     try:
         yield ser
     finally:
-        try:
+        with contextlib.suppress(Exception):
             ser.dtr = False
             ser.rts = False
-        except Exception:
-            pass
-        try:
+        with contextlib.suppress(Exception):
             ser.close()
-        except Exception:
-            pass
 
 
 def sniff_uart0(
@@ -319,8 +318,9 @@ def run_esptool_probe(
     cfg_content: str | None = None,
     runner: CommandRunner = default_command_runner,
 ) -> tuple[list[str], int, str]:
-    """Run a non-destructive esptool probe (chip-id, read-mac, or flash-id)."""
+    """Run a non-destructive esptool probe (chip-id, read-mac, flash-id, or run)."""
     args: list[str] = [
+        esptool_path,
         "--chip",
         "esp32",
         "--port",
@@ -339,10 +339,7 @@ def run_esptool_probe(
     if connect_attempts is not None:
         args.extend(["--connect-attempts", str(connect_attempts)])
     args.append(subcommand)
-    cmd = [esptool_path, *args]
-    res = run_with_esptool_cfg(cmd, runner, cfg_content=cfg_content, timeout=20.0)
-    combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-    return cmd, res.returncode, combined
+    return run_with_esptool_cfg(args, cfg_content=cfg_content, runner=runner, timeout=20.0)
 
 
 def _pulse_dtr_rts_and_listen(
@@ -505,26 +502,28 @@ def enter_bootloader(
                     attempts=attempts,
                 )
 
-    # 4. Lower-baud + --no-stub + --trace diagnostic probe
-    cmd, rc, out = run_esptool_probe(
-        esptool_path, port, "chip-id", baud=57600, before_mode="default-reset",
-        after_mode="no-reset", no_stub=True, trace=True, connect_attempts=3, runner=runner,
-    )
-    attempts.append(BootloaderAttempt("esptool_57600_no_stub_trace", cmd, rc, rc == 0, len(out), out[:600]))
-    logger.write_artifact_log("bootloader-trace-57600.log", out)
-    if rc == 0:
-        return BootloaderResult(
-            synced=True,
-            strategy_used="esptool_57600_no_stub_trace",
-            before_mode="default-reset",
-            chip_info=out,
-            attempts=attempts,
+    # 4. Lower-baud (57600, 9600) + --no-stub + --trace diagnostic probes
+    for probe_baud in (57600, 9600):
+        strategy_name = f"esptool_{probe_baud}_no_stub_trace"
+        cmd, rc, out = run_esptool_probe(
+            esptool_path, port, "chip-id", baud=probe_baud, before_mode="default-reset",
+            after_mode="no-reset", no_stub=True, trace=True, connect_attempts=3, runner=runner,
         )
+        attempts.append(BootloaderAttempt(strategy_name, cmd, rc, rc == 0, len(out), out[:600]))
+        logger.write_artifact_log(f"bootloader-trace-{probe_baud}.log", out)
+        if rc == 0:
+            return BootloaderResult(
+                synced=True,
+                strategy_used=strategy_name,
+                before_mode="default-reset",
+                chip_info=out,
+                attempts=attempts,
+            )
 
     logger.record_troubleshooting(
         "bootloader_sync",
         "All software DTR/RTS reset strategies produced 0 ROM sync bytes on an openable CH340 port.",
-        "Exhausted default-reset, esptool.cfg timings, pyserial DTR/RTS pulses, and 57600 --no-stub.",
+        "Exhausted default-reset, esptool.cfg timings, pyserial DTR/RTS pulses, and 57600/9600 --no-stub.",
         "Classified as hardware-blocked auto-reset (GND/R tied to GND, missing auto-reset transistors, or CH340 DTR/RTS isolation).",
     )
     return BootloaderResult(
@@ -612,7 +611,7 @@ def post_upload_reset(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, str]:
     """Reset ESP32-CAM out of download mode into normal SPI flash boot."""
-    cmd, rc, out = run_esptool_probe(
+    _, rc, out = run_esptool_probe(
         esptool_path, port, "run", baud=115200, before_mode="no-reset",
         after_mode="hard-reset", connect_attempts=2, cfg_content=cfg_content, runner=runner,
     )
@@ -620,7 +619,6 @@ def post_upload_reset(
     if rc == 0:
         return True, "esptool_run_hard_reset"
 
-    # Software RTS pulse fallback
     try:
         with safe_serial_session(
             port, baudrate=115200, timeout=0.1, serial_factory=serial_factory, sleep_fn=sleep_fn,
@@ -693,10 +691,10 @@ def monitor_boot_log(
     port: str,
     logger: DiagnosticLogger,
     timeout_s: float = 25.0,
-    trigger_rts_reset: bool = False,
     serial_factory: SerialFactory | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
+    pulse_rts_on_open: bool = False,
 ) -> tuple[bool, BootLogAnalysis]:
     """Capture 115200 baud UART0 boot log safely and parse startup health."""
     buf = bytearray()
@@ -708,9 +706,7 @@ def monitor_boot_log(
             serial_factory=serial_factory,
             sleep_fn=sleep_fn,
         ) as ser:
-            if trigger_rts_reset:
-                ser.reset_input_buffer()
-                ser.dtr = False
+            if pulse_rts_on_open:
                 ser.rts = True
                 sleep_fn(0.12)
                 ser.rts = False

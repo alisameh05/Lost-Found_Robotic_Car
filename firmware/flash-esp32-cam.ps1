@@ -31,8 +31,11 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 
-function Resolve-PySerialPython {
-    param([string]$Root)
+function Resolve-PythonRuntime {
+    param(
+        [string]$Root,
+        [bool]$RequirePySerial
+    )
 
     $candidates = New-Object System.Collections.Generic.List[string]
     if ($env:LAF_PYTHON) {
@@ -49,13 +52,33 @@ function Resolve-PySerialPython {
             continue
         }
         try {
-            & $candidate -c "import serial" 2>$null
+            if ($RequirePySerial) {
+                & $candidate -c "import serial" 2>$null
+            } else {
+                & $candidate -c "import sys" 2>$null
+            }
             if ($LASTEXITCODE -eq 0) {
                 return (Resolve-Path -LiteralPath $candidate).Path
             }
         } catch {
             continue
         }
+    }
+    return $null
+}
+
+function Resolve-FallbackPortName {
+    if ($Port) {
+        return $Port.Trim().ToUpper()
+    }
+    try {
+        $ports = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Ports'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Status -eq 'OK' -and $_.DeviceID -match 'VID_1A86' }
+        $first = $ports | Select-Object -First 1
+        if ($first -and $first.Name -match '\b(COM\d+)\b') {
+            return $Matches[1].ToUpper()
+        }
+    } catch {
     }
     return $null
 }
@@ -90,12 +113,14 @@ function Invoke-PowerShellSerialFallback {
         $received = $serial.ReadExisting()
         return @{
             Opened = $true
+            Port = $PortName
             Bytes = $received.Length
             Text = $received
         }
     } catch {
         return @{
             Opened = $false
+            Port = $PortName
             Error = $_.Exception.Message
         }
     } finally {
@@ -113,16 +138,6 @@ function Invoke-PowerShellSerialFallback {
     }
 }
 
-$pythonExe = Resolve-PySerialPython -Root $RepoRoot
-if (-not $pythonExe) {
-    Write-Warning 'Python runtime with pyserial not found (checked LAF_PYTHON, .local-runtime\venv, PATH).'
-    if ($Port -and $DiagnoseOnly) {
-        $probe = Invoke-PowerShellSerialFallback -PortName $Port
-        Write-Output ($probe | ConvertTo-Json -Compress)
-    }
-    exit 10
-}
-
 $plainWifiPassword = $null
 if ($null -ne $WifiPassword) {
     if ($WifiPassword -is [System.Security.SecureString]) {
@@ -137,6 +152,24 @@ if ($null -ne $WifiPassword) {
     }
 }
 
+if ([bool]$WifiSsid -xor [bool]$plainWifiPassword) {
+    Write-Error 'Provide both -WifiSsid and -WifiPassword together.'
+    exit 13
+}
+
+$pythonExe = Resolve-PythonRuntime -Root $RepoRoot -RequirePySerial:(-not [bool]$CompileOnly)
+if (-not $pythonExe) {
+    Write-Warning 'Python runtime with pyserial not found (checked LAF_PYTHON, .local-runtime\venv, PATH).'
+    if (-not $CompileOnly) {
+        $fallbackPort = Resolve-FallbackPortName
+        if ($fallbackPort) {
+            $probe = Invoke-PowerShellSerialFallback -PortName $fallbackPort
+            Write-Output ($probe | ConvertTo-Json -Compress)
+        }
+    }
+    exit 10
+}
+
 $cliArgs = @('-u', '-m', 'firmware.esp32_cam_deploy', '--upload-speed', [string]$UploadSpeed, '--boot-timeout', [string]$BootTimeoutSeconds)
 if ($Port) { $cliArgs += @('--port', $Port) }
 if ($DiagnoseOnly) { $cliArgs += '--diagnose-only' }
@@ -149,14 +182,16 @@ if ($JsonReport) { $cliArgs += @('--json-report', $JsonReport) }
 if ($AllowFullErase) { $cliArgs += '--allow-full-erase' }
 if ($ConfirmFullErase) { $cliArgs += '--confirm-full-erase' }
 
-$prevSsid = $env:LAF_ESP32_WIFI_SSID
-$prevPass = $env:LAF_ESP32_WIFI_PASSWORD
+$prevCliSsid = $env:LAF_ESP32_CLI_WIFI_SSID
+$prevCliPass = $env:LAF_ESP32_CLI_WIFI_PASSWORD
 $prevPythonPath = $env:PYTHONPATH
 
 Push-Location -LiteralPath $RepoRoot
 try {
-    if ($WifiSsid) { $env:LAF_ESP32_WIFI_SSID = $WifiSsid }
-    if ($plainWifiPassword) { $env:LAF_ESP32_WIFI_PASSWORD = $plainWifiPassword }
+    if ($WifiSsid -and $plainWifiPassword) {
+        $env:LAF_ESP32_CLI_WIFI_SSID = $WifiSsid
+        $env:LAF_ESP32_CLI_WIFI_PASSWORD = $plainWifiPassword
+    }
     if ($env:PYTHONPATH) {
         $env:PYTHONPATH = "$RepoRoot;$($env:PYTHONPATH)"
     } else {
@@ -166,8 +201,8 @@ try {
     exit $LASTEXITCODE
 } finally {
     $plainWifiPassword = $null
-    if ($null -ne $prevSsid) { $env:LAF_ESP32_WIFI_SSID = $prevSsid } else { Remove-Item Env:LAF_ESP32_WIFI_SSID -ErrorAction SilentlyContinue }
-    if ($null -ne $prevPass) { $env:LAF_ESP32_WIFI_PASSWORD = $prevPass } else { Remove-Item Env:LAF_ESP32_WIFI_PASSWORD -ErrorAction SilentlyContinue }
+    if ($null -ne $prevCliSsid) { $env:LAF_ESP32_CLI_WIFI_SSID = $prevCliSsid } else { Remove-Item Env:LAF_ESP32_CLI_WIFI_SSID -ErrorAction SilentlyContinue }
+    if ($null -ne $prevCliPass) { $env:LAF_ESP32_CLI_WIFI_PASSWORD = $prevCliPass } else { Remove-Item Env:LAF_ESP32_CLI_WIFI_PASSWORD -ErrorAction SilentlyContinue }
     if ($null -ne $prevPythonPath) { $env:PYTHONPATH = $prevPythonPath } else { Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue }
     Pop-Location
 }

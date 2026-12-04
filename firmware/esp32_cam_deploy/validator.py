@@ -8,9 +8,10 @@ import re
 import socket
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from io import BytesIO
-from typing import Any
+from typing import Any, TypeVar
 
 from PIL import Image
 
@@ -20,6 +21,7 @@ from .discovery import REPO_ROOT
 MAX_JPEG_BYTES = 64 * 1024
 EXPECTED_QVGA_SIZE = (320, 240)
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,101 @@ def _extract_boundary(content_type: str) -> bytes:
     return boundary.encode("ascii")
 
 
+class _SocketStreamReader:
+    """Buffered HTTP/1.1 stream reader supporting raw and Transfer-Encoding: chunked bodies."""
+
+    def __init__(self, sock: socket.socket, *, deadline: float, timeout_s: float, max_bytes: int) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._timeout_s = timeout_s
+        self._max_bytes = max_bytes
+        self.raw = bytearray()
+        self.body = bytearray()
+        self.chunked = False
+        self.eof = False
+
+    def _recv_more(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for MJPEG stream data.")
+        self._sock.settimeout(min(remaining, self._timeout_s))
+        chunk = self._sock.recv(8192)
+        if not chunk:
+            self.eof = True
+            raise ValueError("MJPEG stream closed unexpectedly.")
+        self.raw.extend(chunk)
+        if len(self.raw) > self._max_bytes:
+            raise ValueError("MJPEG stream raw buffer exceeded safety bound.")
+
+    def read_http_head(self) -> tuple[int, dict[str, str]]:
+        while b"\r\n\r\n" not in self.raw:
+            self._recv_more()
+        head_end = self.raw.find(b"\r\n\r\n")
+        head_lines = bytes(self.raw[:head_end]).split(b"\r\n")
+        del self.raw[: head_end + 4]
+
+        status_line = head_lines[0].decode("ascii", errors="replace")
+        status_match = re.match(r"HTTP/1\.[01]\s+(\d{3})", status_line)
+        if not status_match:
+            raise ValueError(f"Invalid stream HTTP status line: {status_line!r}")
+        headers: dict[str, str] = {}
+        for raw_line in head_lines[1:]:
+            name, sep, value = raw_line.partition(b":")
+            if sep:
+                headers[name.decode("ascii", errors="replace").strip().lower()] = value.decode(
+                    "ascii", errors="replace"
+                ).strip()
+        self.chunked = headers.get("transfer-encoding", "").lower() == "chunked"
+        if not self.chunked and self.raw:
+            self.body.extend(self.raw)
+            self.raw.clear()
+        return int(status_match.group(1)), headers
+
+    def _decode_available_chunks(self) -> bool:
+        progressed = False
+        while True:
+            eol = self.raw.find(b"\r\n")
+            if eol == -1:
+                break
+            size_tok = bytes(self.raw[:eol]).split(b";", 1)[0].strip()
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size_tok):
+                raise ValueError(f"Malformed HTTP chunk size in stream: {size_tok!r}")
+            chunk_size = int(size_tok, 16)
+            if chunk_size == 0:
+                if len(self.raw) < eol + 4:
+                    break
+                del self.raw[: eol + 4]
+                self.eof = True
+                return True
+            needed = eol + 2 + chunk_size + 2
+            if len(self.raw) < needed:
+                break
+            payload = bytes(self.raw[eol + 2 : eol + 2 + chunk_size])
+            if self.raw[eol + 2 + chunk_size : needed] != b"\r\n":
+                raise ValueError("Missing CRLF after HTTP chunk in stream.")
+            del self.raw[:needed]
+            self.body.extend(payload)
+            progressed = True
+        return progressed
+
+    def fill_body(self, min_bytes: int | None = None, *, needle: bytes | None = None) -> None:
+        while True:
+            if self.chunked:
+                self._decode_available_chunks()
+            has_len = min_bytes is not None and len(self.body) >= min_bytes
+            has_needle = needle is not None and needle in self.body
+            if (min_bytes is None or has_len) and (needle is None or has_needle):
+                return
+            if self.eof:
+                raise ValueError("MJPEG stream ended before expected frame data.")
+            self._recv_more()
+            if not self.chunked:
+                self.body.extend(self.raw)
+                self.raw.clear()
+            if len(self.body) > self._max_bytes:
+                raise ValueError("MJPEG stream buffer exceeded safety bound.")
+
+
 def _read_stream_frames(
     host: str,
     port: int,
@@ -128,115 +225,32 @@ def _read_stream_frames(
         ).encode("ascii")
         sock.sendall(req)
 
-        buf = bytearray()
-
-        def fill_until(predicate: Any) -> None:
-            while not predicate():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for MJPEG stream data.")
-                sock.settimeout(min(remaining, timeout_s))
-                chunk = sock.recv(8192)
-                if not chunk:
-                    raise ValueError("MJPEG stream closed unexpectedly.")
-                buf.extend(chunk)
-                if len(buf) > max_jpeg_bytes * 4:
-                    raise ValueError("MJPEG stream buffer exceeded safety bound.")
-
-        fill_until(lambda: b"\r\n\r\n" in buf)
-        head_end = buf.find(b"\r\n\r\n")
-        head_lines = bytes(buf[:head_end]).split(b"\r\n")
-        del buf[: head_end + 4]
-
-        status_line = head_lines[0].decode("ascii", errors="replace")
-        status_match = re.match(r"HTTP/1\.[01]\s+(\d{3})", status_line)
-        if not status_match:
-            raise ValueError(f"Invalid stream HTTP status line: {status_line!r}")
-        status_code = int(status_match.group(1))
+        reader = _SocketStreamReader(sock, deadline=deadline, timeout_s=timeout_s, max_bytes=max_jpeg_bytes * 4)
+        status_code, headers = reader.read_http_head()
         if status_code != 200:
             raise ValueError(f"MJPEG stream returned HTTP {status_code}")
 
-        headers: dict[str, str] = {}
-        for raw_line in head_lines[1:]:
-            name, sep, value = raw_line.partition(b":")
-            if sep:
-                headers[name.decode("ascii", errors="replace").strip().lower()] = value.decode(
-                    "ascii", errors="replace"
-                ).strip()
         boundary = _extract_boundary(headers.get("content-type", ""))
         delimiter = b"--" + boundary
-        is_chunked = headers.get("transfer-encoding", "").lower() == "chunked"
-
-        decoded = bytearray()
-        chunk_eof = False
-
-        def pump_chunks() -> None:
-            nonlocal chunk_eof
-            if not is_chunked:
-                if buf:
-                    decoded.extend(buf)
-                    buf.clear()
-                return
-            while not chunk_eof:
-                line_end = buf.find(b"\r\n")
-                if line_end == -1:
-                    break
-                size_token = bytes(buf[:line_end]).split(b";", 1)[0].strip()
-                if not size_token or not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size_token):
-                    raise ValueError(f"Malformed HTTP chunk size: {size_token!r}")
-                chunk_size = int(size_token, 16)
-                if chunk_size > max_jpeg_bytes * 2:
-                    raise ValueError("HTTP chunk size exceeds bound.")
-                if chunk_size == 0:
-                    trailer_end = buf.find(b"\r\n\r\n", line_end)
-                    if trailer_end != -1:
-                        del buf[: trailer_end + 4]
-                        chunk_eof = True
-                    elif buf[line_end + 2 : line_end + 4] == b"\r\n":
-                        del buf[: line_end + 4]
-                        chunk_eof = True
-                    break
-                needed = line_end + 2 + chunk_size + 2
-                if len(buf) < needed:
-                    break
-                if buf[line_end + 2 + chunk_size : needed] != b"\r\n":
-                    raise ValueError("Missing CRLF after HTTP chunk.")
-                decoded.extend(buf[line_end + 2 : line_end + 2 + chunk_size])
-                del buf[:needed]
-
-        def fill_decoded(predicate: Any) -> None:
-            pump_chunks()
-            while not predicate():
-                if chunk_eof:
-                    raise ValueError("MJPEG chunked stream ended before expected frames.")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("Timed out waiting for MJPEG stream data.")
-                sock.settimeout(min(remaining, timeout_s))
-                chunk = sock.recv(8192)
-                if not chunk:
-                    raise ValueError("MJPEG stream closed unexpectedly.")
-                buf.extend(chunk)
-                if len(buf) + len(decoded) > max_jpeg_bytes * 6:
-                    raise ValueError("MJPEG stream buffer exceeded safety bound.")
-                pump_chunks()
+        buf = reader.body
 
         for _ in range(min_frames):
-            fill_decoded(lambda: delimiter in decoded)
-            idx = decoded.find(delimiter)
+            reader.fill_body(needle=delimiter)
+            idx = buf.find(delimiter)
             after = idx + len(delimiter)
-            fill_decoded(lambda: len(decoded) >= after + 2)
-            if decoded[after : after + 2] == b"\r\n":
-                del decoded[: after + 2]
-            elif decoded[after : after + 1] == b"\n":
-                del decoded[: after + 1]
+            reader.fill_body(min_bytes=after + 2)
+            if buf[after : after + 2] == b"\r\n":
+                del buf[: after + 2]
+            elif buf[after : after + 1] == b"\n":
+                del buf[: after + 1]
             else:
                 raise ValueError("Malformed MJPEG boundary delimiter.")
 
-            fill_decoded(lambda: b"\r\n\r\n" in decoded)
-            part_head_end = decoded.find(b"\r\n\r\n")
-            part_lines = bytes(decoded[:part_head_end]).split(b"\r\n")
-            del decoded[: part_head_end + 4]
+            reader.fill_body(needle=b"\r\n\r\n")
+            part_head_end = buf.find(b"\r\n\r\n")
+            part_lines = bytes(buf[:part_head_end]).split(b"\r\n")
+            del buf[: part_head_end + 4]
+
             part_headers: dict[str, str] = {}
             for line in part_lines:
                 k, sep, v = line.partition(b":")
@@ -252,18 +266,19 @@ def _read_stream_frames(
                 length = int(part_headers["content-length"])
                 if length <= 0 or length > max_jpeg_bytes:
                     raise ValueError(f"Invalid MJPEG part Content-Length: {length}")
-                fill_decoded(lambda: len(decoded) >= length)
-                frame = bytes(decoded[:length])
-                del decoded[:length]
+                reader.fill_body(min_bytes=length)
+                frame = bytes(buf[:length])
+                del buf[:length]
             else:
                 crlf_delim = b"\r\n" + delimiter
-                fill_decoded(lambda: crlf_delim in decoded)
-                end_idx = decoded.find(crlf_delim)
-                frame = bytes(decoded[:end_idx])
-                del decoded[: end_idx + 2]
+                reader.fill_body(needle=crlf_delim)
+                end_idx = buf.find(crlf_delim)
+                frame = bytes(buf[:end_idx])
+                del buf[: end_idx + 2]
 
-            dims = decode_and_verify_jpeg(frame, max_bytes=max_jpeg_bytes, expected_size=expected_size)
-            verified_dims.append(dims)
+            verified_dims.append(
+                decode_and_verify_jpeg(frame, max_bytes=max_jpeg_bytes, expected_size=expected_size)
+            )
 
     return verified_dims
 
@@ -298,7 +313,7 @@ def verify_backend_camera_link(stream_url: str, capture_url: str) -> tuple[int, 
     return asyncio.run(_verify_backend_link_async(stream_url, capture_url))
 
 
-def _retry_step(label: str, fn: Any, errors: list[str], *, attempts: int = 3) -> Any:
+def _retry_step(label: str, fn: Callable[[], _T], errors: list[str], *, attempts: int = 3) -> _T | None:
     for attempt in range(attempts):
         try:
             return fn()
@@ -350,27 +365,24 @@ def validate_camera_endpoints(
         dims = decode_and_verify_jpeg(body, max_bytes=MAX_JPEG_BYTES, expected_size=expected_size)
         return len(body), dims
 
-    def check_stream() -> int:
-        dims_list = _read_stream_frames(
-            ip_address,
-            stream_port,
-            "/stream",
-            min_frames=2,
-            timeout_s=timeout_s,
-            expected_size=expected_size,
-        )
-        return len(dims_list)
-
     index_ok = bool(_retry_step("GET /", check_index, errors))
-    cap_res = _retry_step("GET /capture", check_capture, errors)
-    capture_ok = cap_res is not None
-    capture_size: int | None = cap_res[0] if cap_res is not None else None
-    capture_dims: tuple[int, int] | None = cap_res[1] if cap_res is not None else None
-    stream_frames = _retry_step(f"GET :{stream_port}/stream", check_stream, errors) or 0
+    capture_res = _retry_step("GET /capture", check_capture, errors)
+    capture_ok = capture_res is not None
+    capture_size = capture_res[0] if capture_res is not None else None
+    capture_dims = capture_res[1] if capture_res is not None else None
+
+    dims_list = _retry_step(
+        f"GET :{stream_port}/stream",
+        lambda: _read_stream_frames(
+            ip_address, stream_port, "/stream", min_frames=2, timeout_s=timeout_s, expected_size=expected_size
+        ),
+        errors,
+    )
+    stream_frames = len(dims_list) if dims_list is not None else 0
     stream_ok = stream_frames >= 2
 
-    backend_ok = False
     backend_dims: tuple[int, int] | None = None
+    backend_ok = False
     if stream_ok or capture_ok:
         try:
             backend_dims = verify_backend_camera_link(stream_url, capture_url)

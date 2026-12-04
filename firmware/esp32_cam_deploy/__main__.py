@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from .compiler import CompileError, compile_sketch, resolve_credentials
+from .compiler import BuildArtifact, CompileError, UnsafePathError, compile_sketch, resolve_credentials
 from .diagnostics import (
     DeployReport,
     DiagnosticLogger,
@@ -67,6 +67,25 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _fail_report(
+    report: DeployReport,
+    *,
+    code: ExitCode,
+    stage: str,
+    remediation: str,
+    status: str = "failed",
+    hardware_blocked_reason: str | None = None,
+) -> DeployReport:
+    report.status = status
+    report.exit_code = int(code)
+    report.classification = code.name
+    report.failure_stage = stage
+    report.remediation = remediation
+    if hardware_blocked_reason is not None:
+        report.hardware_blocked_reason = hardware_blocked_reason
+    return report
+
+
 def _finalize(
     report: DeployReport,
     logger: DiagnosticLogger,
@@ -82,8 +101,8 @@ def _finalize(
         level="INFO" if report.exit_code == 0 else "ERROR",
     )
     if report.launch_command:
-        print(f"Launch app: {report.launch_command}")
-    print(f"Status: {report.classification} (exit {report.exit_code}) | Report: {target_json}")
+        sys.stdout.write(f"Launch app: {report.launch_command}\n")
+    sys.stdout.write(f"Status: {report.classification} (exit {report.exit_code}) | Report: {target_json}\n")
     return int(report.exit_code)
 
 
@@ -96,168 +115,93 @@ def _check_missing_for_mode(discovery: DiscoveryResult, *, compile_only: bool) -
             missing.append("arduino-cli")
         if discovery.esp32_core_version is None or not discovery.esp32cam_fqbn_valid:
             missing.append("esp32:esp32:esp32cam")
+        elif not all(discovery.required_libraries_present.values()):
+            missing.extend(
+                f"core-lib:{name}" for name, ok in discovery.required_libraries_present.items() if not ok
+            )
         return missing
     return list(discovery.missing_components)
 
 
-def run_cli(
-    argv: list[str] | None = None,
+def _run_diagnose_only(
     *,
-    repo_root: Path = REPO_ROOT,
-) -> int:
-    """Execute the full ESP32-CAM deployment workflow and return a deterministic exit code."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    redactor = SecretRedactor()
-    redactor.register(
-        ssid=args.wifi_ssid or os.environ.get("LAF_ESP32_WIFI_SSID"),
-        password=args.wifi_password or os.environ.get("LAF_ESP32_WIFI_PASSWORD"),
-    )
-
-    resolved_repo = repo_root.resolve()
-    log_dir = (args.log_dir or default_log_dir()).resolve()
-    if log_dir.is_relative_to(resolved_repo):
-        print("Error: --log-dir must reside outside the Git repository.", file=sys.stderr)
-        return int(ExitCode.SAFETY_ABORT)
-    if args.json_report is not None and args.json_report.resolve().is_relative_to(resolved_repo):
-        print("Error: --json-report must reside outside the Git repository.", file=sys.stderr)
-        return int(ExitCode.SAFETY_ABORT)
-    if args.wifi_config_path is not None and args.wifi_config_path.resolve().is_relative_to(resolved_repo):
-        print("Error: --wifi-config-path must reside outside the Git repository.", file=sys.stderr)
-        return int(ExitCode.SAFETY_ABORT)
-    logger = DiagnosticLogger(log_dir, redactor=redactor)
-
-    if args.allow_full_erase and not args.confirm_full_erase:
-        report = DeployReport(
-            status="aborted",
-            exit_code=int(ExitCode.SAFETY_ABORT),
-            classification="SAFETY_ABORT",
-            failure_stage="preflight",
-            remediation="Full-flash erase requires explicit --confirm-full-erase authorization.",
-            log_dir=str(log_dir),
+    discovery: DiscoveryResult,
+    port_name: str,
+    sniff_excerpt: str,
+    sniff_bytes: int,
+    logger: DiagnosticLogger,
+    report: DeployReport,
+) -> DeployReport:
+    assert discovery.esptool is not None
+    bootloader_res = enter_bootloader(esptool_path=discovery.esptool.path, port=port_name, logger=logger)
+    mac_info: str | None = None
+    flash_info: str | None = None
+    if bootloader_res.synced:
+        _, mac_rc, mac_out = run_esptool_probe(
+            discovery.esptool.path,
+            port_name,
+            "read-mac",
+            before_mode=bootloader_res.before_mode,
+            after_mode="no-reset",
+            cfg_content=bootloader_res.esptool_cfg_content,
         )
-        return _finalize(report, logger, redactor, args.json_report)
-
-    discovery = discover_environment(requested_port=args.port, repo_root=repo_root)
-    logger.log("discovery", "completed", "Environment and serial port discovery finished.", details=discovery.to_dict())
-
-    report = DeployReport(
-        status="in_progress",
-        exit_code=int(ExitCode.SUCCESS),
-        classification="IN_PROGRESS",
-        log_dir=str(log_dir),
-        discovery=discovery.to_dict(),
-    )
-
-    missing = _check_missing_for_mode(discovery, compile_only=bool(args.compile_only))
-    if missing:
-        report.status = "failed"
-        report.exit_code = int(ExitCode.ENV_MISSING)
-        report.classification = "ENV_MISSING"
-        report.failure_stage = "discovery"
-        report.remediation = f"Missing required components: {', '.join(missing)}"
-        return _finalize(report, logger, redactor, args.json_report)
-
-    if not args.compile_only and discovery.selected_port is None:
-        report.status = "failed"
-        report.exit_code = int(ExitCode.PORT_NOT_FOUND_OR_AMBIGUOUS)
-        report.classification = "PORT_NOT_FOUND_OR_AMBIGUOUS"
-        report.failure_stage = "discovery"
-        report.remediation = discovery.port_issue or "No active ESP32-CAM COM port available."
-        return _finalize(report, logger, redactor, args.json_report)
-
-    bootloader_res: BootloaderResult | None = None
-    if not args.compile_only:
-        assert discovery.selected_port is not None
-        assert discovery.esptool is not None
-        port_name = discovery.selected_port.port
-
-        sniff = sniff_uart0(port_name)
-        logger.log(
-            "serial_access",
-            "uart0_sniff",
-            f"Passive UART0 sniff on {port_name}: opened={sniff.opened}, bytes={sniff.bytes_read}",
-            details={"opened": sniff.opened, "locked": sniff.locked, "bytes_read": sniff.bytes_read},
+        mac_info = mac_out if mac_rc == 0 else None
+        _, fid_rc, fid_out = run_esptool_probe(
+            discovery.esptool.path,
+            port_name,
+            "flash-id",
+            before_mode="no-reset",
+            after_mode="no-reset",
         )
-        if sniff.locked:
-            report.status = "failed"
-            report.exit_code = int(ExitCode.PORT_LOCKED)
-            report.classification = "PORT_LOCKED"
-            report.failure_stage = "serial_access"
-            report.serial_diagnostics = {"sniff": {"opened": False, "locked": True, "error": sniff.error}}
-            report.remediation = (
-                f"Serial port {port_name} is locked by another process. "
-                "Close Arduino IDE Serial Monitor or any serial terminal."
-            )
-            return _finalize(report, logger, redactor, args.json_report)
+        flash_info = fid_out if fid_rc == 0 else None
 
-        if args.diagnose_only:
-            bootloader_res = enter_bootloader(
-                esptool_path=discovery.esptool.path,
-                port=port_name,
-                logger=logger,
-            )
-            mac_info: str | None = None
-            flash_info: str | None = None
-            if bootloader_res.synced:
-                _, mac_rc, mac_out = run_esptool_probe(
-                    discovery.esptool.path,
-                    port_name,
-                    "read-mac",
-                    before_mode=bootloader_res.before_mode,
-                    after_mode="no-reset",
-                    cfg_content=bootloader_res.esptool_cfg_content,
-                )
-                if mac_rc == 0:
-                    mac_info = mac_out
-                _, fid_rc, fid_out = run_esptool_probe(
-                    discovery.esptool.path,
-                    port_name,
-                    "flash-id",
-                    before_mode="no-reset",
-                    after_mode="no-reset",
-                )
-                if fid_rc == 0:
-                    flash_info = fid_out
+    report.serial_diagnostics = {
+        "sniff": {"opened": True, "bytes_read": sniff_bytes, "excerpt": sniff_excerpt[:400]},
+        "bootloader": {
+            "synced": bootloader_res.synced,
+            "strategy_used": bootloader_res.strategy_used,
+            "hardware_blocked": bootloader_res.hardware_blocked,
+            "port_locked": bootloader_res.port_locked,
+            "error": bootloader_res.error,
+            "attempts": [a.__dict__ for a in bootloader_res.attempts],
+        },
+        "mac_info": mac_info,
+        "flash_info": flash_info,
+    }
+    if bootloader_res.port_locked:
+        return _fail_report(
+            report,
+            code=ExitCode.PORT_LOCKED,
+            stage="serial_access",
+            remediation=bootloader_res.error or "Serial port locked.",
+        )
+    if not bootloader_res.synced:
+        return _fail_report(
+            report,
+            code=ExitCode.BOOTLOADER_BLOCKED,
+            stage="bootloader_sync",
+            status="blocked",
+            hardware_blocked_reason=bootloader_res.error,
+            remediation=(
+                "Auto-reset into ROM bootloader failed across all software DTR/RTS strategies. "
+                "Use -ManualBootloaderFallback (hold IO0 + tap RST) or verify hardware auto-reset wiring."
+            ),
+        )
+    report.status = "passed"
+    report.exit_code = int(ExitCode.SUCCESS)
+    report.classification = "SUCCESS"
+    report.remediation = "Serial diagnostics and bootloader communication verified."
+    return report
 
-            report.serial_diagnostics = {
-                "sniff": {"opened": sniff.opened, "bytes_read": sniff.bytes_read, "excerpt": sniff.text[:400]},
-                "bootloader": {
-                    "synced": bootloader_res.synced,
-                    "strategy_used": bootloader_res.strategy_used,
-                    "hardware_blocked": bootloader_res.hardware_blocked,
-                    "port_locked": bootloader_res.port_locked,
-                    "error": bootloader_res.error,
-                    "attempts": [a.__dict__ for a in bootloader_res.attempts],
-                },
-                "mac_info": mac_info,
-                "flash_info": flash_info,
-            }
-            if bootloader_res.port_locked:
-                report.status = "failed"
-                report.exit_code = int(ExitCode.PORT_LOCKED)
-                report.classification = "PORT_LOCKED"
-                report.failure_stage = "serial_access"
-                report.remediation = bootloader_res.error
-            elif not bootloader_res.synced:
-                report.status = "blocked"
-                report.exit_code = int(ExitCode.BOOTLOADER_BLOCKED)
-                report.classification = "BOOTLOADER_BLOCKED"
-                report.failure_stage = "bootloader_sync"
-                report.hardware_blocked_reason = bootloader_res.error
-                report.remediation = (
-                    "Auto-reset into ROM bootloader failed across all software DTR/RTS strategies. "
-                    "Use -ManualBootloaderFallback (hold IO0 + tap RST) or verify hardware auto-reset wiring."
-                )
-            else:
-                report.status = "passed"
-                report.exit_code = int(ExitCode.SUCCESS)
-                report.classification = "SUCCESS"
-                report.remediation = "Serial diagnostics and bootloader communication verified."
-            return _finalize(report, logger, redactor, args.json_report)
 
-    # Compilation stage
+def _run_compile_stage(
+    *,
+    args: argparse.Namespace,
+    discovery: DiscoveryResult,
+    logger: DiagnosticLogger,
+    redactor: SecretRedactor,
+    repo_root: Path,
+) -> tuple[BuildArtifact | None, tuple[ExitCode, str, str] | None]:
     assert discovery.arduino_cli is not None
     sketch_path = Path(discovery.sketch_path)
     arduino_data_dir = Path(discovery.arduino_data_dir) if discovery.arduino_data_dir else None
@@ -267,11 +211,11 @@ def run_cli(
             wifi_ssid=args.wifi_ssid,
             wifi_password=args.wifi_password,
             wifi_config_path=args.wifi_config_path,
-            require_real_credentials=not bool(args.compile_only),
+            require_real_credentials=not (args.compile_only or args.skip_validate),
             repo_root=repo_root,
             redactor=redactor,
         )
-        build_artifact = compile_sketch(
+        artifact = compile_sketch(
             arduino_cli_path=discovery.arduino_cli.path,
             sketch_path=sketch_path,
             credentials=creds,
@@ -280,71 +224,39 @@ def run_cli(
             core_version=discovery.esp32_core_version,
             repo_root=repo_root,
         )
+        return artifact, None
+    except UnsafePathError as exc:
+        logger.log("compile", "safety_abort", str(exc), level="ERROR")
+        return None, (ExitCode.SAFETY_ABORT, "compile", str(exc))
     except CompileError as exc:
         logger.log("compile", "failed", str(exc), level="ERROR")
-        report.status = "failed"
-        report.exit_code = int(ExitCode.COMPILE_FAILED)
-        report.classification = "COMPILE_FAILED"
-        report.failure_stage = "compile"
-        report.remediation = str(exc)
-        return _finalize(report, logger, redactor, args.json_report)
+        return None, (ExitCode.COMPILE_FAILED, "compile", str(exc))
 
-    report.build = build_artifact.to_dict()
-    if args.compile_only:
-        report.status = "passed"
-        report.exit_code = int(ExitCode.SUCCESS)
-        report.classification = "SUCCESS"
-        report.remediation = "Compilation and flash_args verification succeeded."
-        return _finalize(report, logger, redactor, args.json_report)
 
-    # Bootloader stage
-    assert discovery.selected_port is not None
-    assert discovery.esptool is not None
-    port_name = discovery.selected_port.port
-
-    bootloader_res = enter_bootloader(
-        esptool_path=discovery.esptool.path,
-        port=port_name,
-        logger=logger,
-    )
-    if not bootloader_res.synced and bootloader_res.hardware_blocked and args.manual_bootloader_fallback:
-        bootloader_res = wait_for_manual_bootloader(
-            esptool_path=discovery.esptool.path,
-            port=port_name,
-            logger=logger,
-        )
-
+def _record_bootloader(report: DeployReport, res: BootloaderResult) -> None:
     report.serial_diagnostics["bootloader"] = {
-        "synced": bootloader_res.synced,
-        "strategy_used": bootloader_res.strategy_used,
-        "before_mode": bootloader_res.before_mode,
-        "hardware_blocked": bootloader_res.hardware_blocked,
-        "port_locked": bootloader_res.port_locked,
-        "error": bootloader_res.error,
-        "attempts": [a.__dict__ for a in bootloader_res.attempts],
+        "synced": res.synced,
+        "strategy_used": res.strategy_used,
+        "before_mode": res.before_mode,
+        "hardware_blocked": res.hardware_blocked,
+        "port_locked": res.port_locked,
+        "error": res.error,
+        "attempts": [a.__dict__ for a in res.attempts],
     }
 
-    if bootloader_res.port_locked:
-        report.status = "failed"
-        report.exit_code = int(ExitCode.PORT_LOCKED)
-        report.classification = "PORT_LOCKED"
-        report.failure_stage = "serial_access"
-        report.remediation = bootloader_res.error
-        return _finalize(report, logger, redactor, args.json_report)
 
-    if not bootloader_res.synced:
-        report.status = "blocked"
-        report.exit_code = int(ExitCode.BOOTLOADER_BLOCKED)
-        report.classification = "BOOTLOADER_BLOCKED"
-        report.failure_stage = "bootloader_sync"
-        report.hardware_blocked_reason = bootloader_res.error
-        report.remediation = (
-            "All software bootloader strategies failed on an openable CH340 port. "
-            "Retry with -ManualBootloaderFallback (hold IO0 + tap RST) or inspect GND/R & EN auto-reset wiring."
-        )
-        return _finalize(report, logger, redactor, args.json_report)
-
-    # Flash & verify stage
+def _run_flash_and_boot(
+    *,
+    args: argparse.Namespace,
+    discovery: DiscoveryResult,
+    build_artifact: BuildArtifact,
+    bootloader_res: BootloaderResult,
+    port_name: str,
+    logger: DiagnosticLogger,
+    report: DeployReport,
+) -> DeployReport:
+    assert discovery.esptool is not None
+    assert discovery.arduino_cli is not None
     try:
         flash_res = flash_and_verify(
             esptool_path=discovery.esptool.path,
@@ -359,80 +271,266 @@ def run_cli(
             confirm_full_erase=bool(args.confirm_full_erase),
         )
     except SafetyAbortError as exc:
-        report.status = "aborted"
-        report.exit_code = int(ExitCode.SAFETY_ABORT)
-        report.classification = "SAFETY_ABORT"
-        report.failure_stage = "flash_write"
-        report.remediation = str(exc)
-        return _finalize(report, logger, redactor, args.json_report)
+        return _fail_report(
+            report, code=ExitCode.SAFETY_ABORT, stage="flash_write", status="aborted", remediation=str(exc)
+        )
 
     report.flash = flash_res.to_dict()
     if not flash_res.verified:
-        report.status = "failed"
-        report.exit_code = int(flash_res.failure_code)
-        report.classification = flash_res.failure_code.name
-        report.failure_stage = "flash_verify" if flash_res.uploaded else "flash_write"
-        report.remediation = flash_res.error
-        return _finalize(report, logger, redactor, args.json_report)
+        return _fail_report(
+            report,
+            code=flash_res.failure_code,
+            stage="flash_verify" if flash_res.uploaded else "flash_write",
+            remediation=flash_res.error or "Flash write or verify failed.",
+        )
 
-    # Post-upload reset & boot monitoring (open UART0 before pulsing RTS reset)
+    reset_ok, reset_method = post_upload_reset(
+        esptool_path=discovery.esptool.path,
+        port=port_name,
+        logger=logger,
+        cfg_content=bootloader_res.esptool_cfg_content,
+    )
+    report.boot["post_reset_method"] = reset_method
     _, boot_analysis = monitor_boot_log(
         port=port_name,
         logger=logger,
         timeout_s=args.boot_timeout,
-        trigger_rts_reset=True,
+        pulse_rts_on_open=not reset_ok,
     )
     if (
         not boot_analysis.normal_flash_boot
         and not boot_analysis.brownout_detected
         and not boot_analysis.watchdog_or_panic
     ):
-        reset_ok, reset_method = post_upload_reset(
-            esptool_path=discovery.esptool.path,
+        _, boot_analysis = monitor_boot_log(
             port=port_name,
             logger=logger,
-            cfg_content=bootloader_res.esptool_cfg_content,
+            timeout_s=args.boot_timeout,
+            pulse_rts_on_open=True,
         )
-        if reset_ok:
-            _, boot_analysis = monitor_boot_log(port=port_name, logger=logger, timeout_s=args.boot_timeout)
-            report.boot["post_reset_method"] = reset_method
 
     report.boot.update(boot_analysis.to_dict())
-
-    fault = boot_analysis.classify_fault(skip_validate=bool(args.skip_validate))
+    fault = boot_analysis.classify_outcome(skip_validate=bool(args.skip_validate))
     if fault is not None:
-        fault_code, fault_stage, fault_msg = fault
-        report.status = "failed"
-        report.exit_code = int(fault_code)
-        report.classification = fault_code.name
-        report.failure_stage = fault_stage
-        report.remediation = fault_msg
-        return _finalize(report, logger, redactor, args.json_report)
+        code, stage, msg = fault
+        return _fail_report(report, code=code, stage=stage, remediation=msg)
 
     if args.skip_validate:
         report.status = "passed"
         report.exit_code = int(ExitCode.SUCCESS)
         report.classification = "SUCCESS"
         report.remediation = "Flash, verification, normal boot, and camera init succeeded (-SkipValidate)."
-        return _finalize(report, logger, redactor, args.json_report)
+        return report
 
     assert boot_analysis.wifi_ip is not None
     validation = validate_camera_endpoints(boot_analysis.wifi_ip, logger=logger)
     report.validation = validation.to_dict()
     if not validation.passed:
-        report.status = "failed"
-        report.exit_code = int(ExitCode.NETWORK_OR_ENDPOINT_FAILED)
-        report.classification = "NETWORK_OR_ENDPOINT_FAILED"
-        report.failure_stage = "endpoint_http"
-        report.remediation = "; ".join(validation.errors) or "HTTP/MJPEG endpoint validation failed."
-        return _finalize(report, logger, redactor, args.json_report)
+        return _fail_report(
+            report,
+            code=ExitCode.NETWORK_OR_ENDPOINT_FAILED,
+            stage="endpoint_http",
+            remediation="; ".join(validation.errors) or "HTTP/MJPEG endpoint validation failed.",
+        )
 
     report.status = "passed"
     report.exit_code = int(ExitCode.SUCCESS)
     report.classification = "SUCCESS"
     report.launch_command = f"./launch.ps1 -BluetoothTerminal -RobotCameraUrl {validation.stream_url}"
     report.remediation = "ESP32-CAM flashed, verified, booted, and validated end-to-end."
-    return _finalize(report, logger, redactor, args.json_report)
+    return report
+
+
+def run_cli(
+    argv: list[str] | None = None,
+    *,
+    repo_root: Path = REPO_ROOT,
+) -> int:
+    """Execute the full ESP32-CAM deployment workflow and return a deterministic exit code."""
+    args = build_parser().parse_args(argv)
+    redactor = SecretRedactor()
+    redactor.register(
+        ssid=args.wifi_ssid or os.environ.get("LAF_ESP32_CLI_WIFI_SSID") or os.environ.get("LAF_ESP32_WIFI_SSID"),
+        password=(
+            args.wifi_password
+            or os.environ.get("LAF_ESP32_CLI_WIFI_PASSWORD")
+            or os.environ.get("LAF_ESP32_WIFI_PASSWORD")
+        ),
+    )
+
+    resolved_repo = repo_root.resolve()
+    log_dir = (args.log_dir or default_log_dir()).resolve()
+    if log_dir.is_relative_to(resolved_repo):
+        sys.stderr.write("Error: --log-dir must reside outside the Git repository.\n")
+        return int(ExitCode.SAFETY_ABORT)
+    if args.json_report and args.json_report.resolve().is_relative_to(resolved_repo):
+        sys.stderr.write("Error: --json-report must reside outside the Git repository.\n")
+        return int(ExitCode.SAFETY_ABORT)
+
+    logger = DiagnosticLogger(log_dir, redactor=redactor)
+    report = DeployReport(status="in_progress", exit_code=0, classification="IN_PROGRESS", log_dir=str(log_dir))
+
+    if args.allow_full_erase and not args.confirm_full_erase:
+        return _finalize(
+            _fail_report(
+                report,
+                code=ExitCode.SAFETY_ABORT,
+                stage="preflight",
+                status="aborted",
+                remediation="Full-flash erase requires explicit --confirm-full-erase authorization.",
+            ),
+            logger,
+            redactor,
+            args.json_report,
+        )
+
+    discovery = discover_environment(requested_port=args.port, repo_root=repo_root)
+    report.discovery = discovery.to_dict()
+    logger.log("discovery", "completed", "Environment and serial port discovery finished.", details=report.discovery)
+
+    missing = _check_missing_for_mode(discovery, compile_only=bool(args.compile_only))
+    if missing:
+        return _finalize(
+            _fail_report(
+                report,
+                code=ExitCode.ENV_MISSING,
+                stage="discovery",
+                remediation=f"Missing required components: {', '.join(missing)}",
+            ),
+            logger,
+            redactor,
+            args.json_report,
+        )
+
+    if not args.compile_only and discovery.selected_port is None:
+        return _finalize(
+            _fail_report(
+                report,
+                code=ExitCode.PORT_NOT_FOUND_OR_AMBIGUOUS,
+                stage="discovery",
+                remediation=discovery.port_issue or "No active ESP32-CAM COM port available.",
+            ),
+            logger,
+            redactor,
+            args.json_report,
+        )
+
+    if not args.compile_only:
+        assert discovery.selected_port is not None
+        port_name = discovery.selected_port.port
+        sniff = sniff_uart0(port_name)
+        logger.log(
+            "serial_access",
+            "uart0_sniff",
+            f"Passive UART0 sniff on {port_name}: opened={sniff.opened}, bytes={sniff.bytes_read}",
+            details={"opened": sniff.opened, "locked": sniff.locked, "bytes_read": sniff.bytes_read},
+        )
+        if sniff.locked:
+            report.serial_diagnostics = {"sniff": {"opened": False, "locked": True, "error": sniff.error}}
+            return _finalize(
+                _fail_report(
+                    report,
+                    code=ExitCode.PORT_LOCKED,
+                    stage="serial_access",
+                    remediation=f"Serial port {port_name} is locked by another process.",
+                ),
+                logger,
+                redactor,
+                args.json_report,
+            )
+        if args.diagnose_only:
+            return _finalize(
+                _run_diagnose_only(
+                    discovery=discovery,
+                    port_name=port_name,
+                    sniff_excerpt=sniff.text,
+                    sniff_bytes=sniff.bytes_read,
+                    logger=logger,
+                    report=report,
+                ),
+                logger,
+                redactor,
+                args.json_report,
+            )
+
+    build_artifact, compile_err = _run_compile_stage(
+        args=args, discovery=discovery, logger=logger, redactor=redactor, repo_root=repo_root
+    )
+    if compile_err is not None or build_artifact is None:
+        assert compile_err is not None
+        code, stage, msg = compile_err
+        return _finalize(
+            _fail_report(
+                report,
+                code=code,
+                stage=stage,
+                status="aborted" if code == ExitCode.SAFETY_ABORT else "failed",
+                remediation=msg,
+            ),
+            logger,
+            redactor,
+            args.json_report,
+        )
+
+    report.build = build_artifact.to_dict()
+    if args.compile_only:
+        report.status = "passed"
+        report.exit_code = int(ExitCode.SUCCESS)
+        report.classification = "SUCCESS"
+        report.remediation = "Compilation and flash_args verification succeeded."
+        return _finalize(report, logger, redactor, args.json_report)
+
+    assert discovery.selected_port is not None and discovery.esptool is not None
+    port_name = discovery.selected_port.port
+    bootloader_res = enter_bootloader(esptool_path=discovery.esptool.path, port=port_name, logger=logger)
+    if not bootloader_res.synced and bootloader_res.hardware_blocked and args.manual_bootloader_fallback:
+        bootloader_res = wait_for_manual_bootloader(esptool_path=discovery.esptool.path, port=port_name, logger=logger)
+    _record_bootloader(report, bootloader_res)
+
+    if bootloader_res.port_locked:
+        return _finalize(
+            _fail_report(
+                report,
+                code=ExitCode.PORT_LOCKED,
+                stage="serial_access",
+                remediation=bootloader_res.error or "Serial port locked.",
+            ),
+            logger,
+            redactor,
+            args.json_report,
+        )
+    if not bootloader_res.synced:
+        return _finalize(
+            _fail_report(
+                report,
+                code=ExitCode.BOOTLOADER_BLOCKED,
+                stage="bootloader_sync",
+                status="blocked",
+                hardware_blocked_reason=bootloader_res.error,
+                remediation=(
+                    "All software bootloader strategies failed on an openable CH340 port. "
+                    "Retry with -ManualBootloaderFallback (hold IO0 + tap RST) or inspect GND/R & EN auto-reset wiring."
+                ),
+            ),
+            logger,
+            redactor,
+            args.json_report,
+        )
+
+    return _finalize(
+        _run_flash_and_boot(
+            args=args,
+            discovery=discovery,
+            build_artifact=build_artifact,
+            bootloader_res=bootloader_res,
+            port_name=port_name,
+            logger=logger,
+            report=report,
+        ),
+        logger,
+        redactor,
+        args.json_report,
+    )
 
 
 def main() -> None:
