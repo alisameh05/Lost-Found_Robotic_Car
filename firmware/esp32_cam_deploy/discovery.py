@@ -71,6 +71,7 @@ class DriverInfo:
     provider_name: str | None
     inf_name: str | None
     is_signed: bool | None
+    device_id: str | None = None
     warning: str | None = None
 
 
@@ -473,7 +474,7 @@ def inspect_ch340_driver(
     if driver_records is None:
         driver_records = _run_powershell_json(
             "Get-CimInstance Win32_PnPSignedDriver -Filter \"DeviceClass='Ports'\" | "
-            "Select-Object DeviceName, DriverVersion, DriverDate, DriverProviderName, InfName, IsSigned | "
+            "Select-Object DeviceName, DeviceID, DriverVersion, DriverDate, DriverProviderName, InfName, IsSigned | "
             "ConvertTo-Json -Compress",
             runner=runner,
         )
@@ -506,6 +507,7 @@ def inspect_ch340_driver(
         provider_name=provider_name,
         inf_name=str(chosen.get("InfName")) if chosen.get("InfName") else None,
         is_signed=bool(chosen["IsSigned"]) if chosen.get("IsSigned") is not None else None,
+        device_id=str(chosen.get("DeviceID")) if chosen.get("DeviceID") else None,
         warning=warning,
     )
 

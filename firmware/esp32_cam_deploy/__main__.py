@@ -157,14 +157,7 @@ def _run_diagnose_only(
 
     report.serial_diagnostics = {
         "sniff": {"opened": True, "bytes_read": sniff_bytes, "excerpt": sniff_excerpt[:400]},
-        "bootloader": {
-            "synced": bootloader_res.synced,
-            "strategy_used": bootloader_res.strategy_used,
-            "hardware_blocked": bootloader_res.hardware_blocked,
-            "port_locked": bootloader_res.port_locked,
-            "error": bootloader_res.error,
-            "attempts": [a.__dict__ for a in bootloader_res.attempts],
-        },
+        "bootloader": bootloader_res.to_dict(),
         "mac_info": mac_info,
         "flash_info": flash_info,
     }
@@ -234,15 +227,7 @@ def _run_compile_stage(
 
 
 def _record_bootloader(report: DeployReport, res: BootloaderResult) -> None:
-    report.serial_diagnostics["bootloader"] = {
-        "synced": res.synced,
-        "strategy_used": res.strategy_used,
-        "before_mode": res.before_mode,
-        "hardware_blocked": res.hardware_blocked,
-        "port_locked": res.port_locked,
-        "error": res.error,
-        "attempts": [a.__dict__ for a in res.attempts],
-    }
+    report.serial_diagnostics["bootloader"] = res.to_dict()
 
 
 def _run_flash_and_boot(
