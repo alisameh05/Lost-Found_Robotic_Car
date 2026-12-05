@@ -71,7 +71,22 @@ The presence of a WCH CH340 USB-UART bridge does **not** guarantee functional so
 - Full-flash erasure (`erase-flash` / `-e`) is never executed unless both `-AllowFullErase` and `-ConfirmFullErase` are passed.
 - Passive UART0 monitoring always sets `dtr = False` and `rts = False` **before** calling `serial.open()` to prevent unintended Win32 `SetCommState` resets.
 
-## Verified Hardware Bench Record (2026-12-05 — ESP32-CAM-MB / COM8)
+## Verified Hardware Bench Record (2026-12-05 — OV2640 + ESP32-CAM-MB / COM8 — PASSED)
+
+- **Target Host & Toolchain:** Windows 11 Pro, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).
+- **Discovered Programmer & Driver:** `USB-SERIAL CH340 (COM8)` (`USB\VID_1A86&PID_7523\5&5E7D000&0&1`, `Status=OK`, `ConfigManagerErrorCode=0`), signed WCH driver `ch341ser.inf` (`oem115.inf`, `wch.cn`, `3.9.2024.9`).
+- **Target Chip & MAC:** `ESP32-D0WD-V3 (revision v3.1)`, `40MHz` crystal, MAC `84:1f:e8:69:58:e4`.
+- **Compilation (`esp32:esp32:esp32cam`):** Staged compilation succeeded cleanly outside Git (`1,057,024` bytes / `3,145,728` max, `dio`, `80m`, `4MB`, `-DBOARD_HAS_PSRAM`, AI Thinker GPIO pins verified, `0x1000` / `0x8000` / `0xe000` / `0x10000` segments extracted from `flash_args`, app SHA-256 `6e7300a8eaec958a707c699546376f68a77438734b0ffe6eaf9e071c7ef9af6b`, zero Wi-Fi credentials logged).
+- **Zero-Button Bootloader, Flash & Explicit Verification:** `esptool_default_reset` (`--before default-reset`) synced at `115200` baud with zero manual button presses; `write-flash` wrote all 4 segments at `115200` baud, and explicit `verify-flash` (`--before no-reset`) passed with `Verification successful (digest matched)` across all 4 segments (`0` mismatches).
+- **Automatic Post-Upload Reset & Boot Monitor:** `esptool_run_hard_reset` booted cleanly into normal SPI flash boot (confirmed `boot:0x13` in liveness probe and `ESP32-CAM Serial Terminal HTTP/MJPEG starting...`, zero brownout/WDT loops), detecting `PSRAM: yes`, `Camera sensor PID: 0x0026` (OV2640), Wi-Fi IPv4 `192.168.1.152`, and started HTTP/MJPEG servers.
+- **Live Wi-Fi HTTP/MJPEG & Backend Validation (`Exit 0` / `SUCCESS`):**
+  - `GET http://192.168.1.152/` → HTTP `200`, `text/html` (`index_ok: true`)
+  - `GET http://192.168.1.152/capture` → HTTP `200`, `image/jpeg`, `12,237` bytes, `320x240` (`capture_ok: true`)
+  - `GET http://192.168.1.152:81/stream` → HTTP `200`, `multipart/x-mixed-replace`, `2` valid frames (`stream_ok: true`)
+  - `backend.app.esp32_http_camera.Esp32HttpCameraLink` → connected and decoded live `320x240` frame (`backend_link_ok: true`)
+- **Verified Launch Command:** `./launch.ps1 -BluetoothTerminal -RobotCameraUrl http://192.168.1.152:81/stream`
+
+## Verified Hardware Bench Record (2026-12-05 — Initial Board / COM8 — Hardware Blocked)
 
 - **Target Host & Toolchain:** Windows 11 Pro, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).
 - **Discovered Programmer & Driver:** `USB-SERIAL CH340 (COM8)` (`USB\VID_1A86&PID_7523\5&5E7D000&0&1`, `Status=OK`, `ConfigManagerErrorCode=0`), signed WCH driver `ch341ser.inf` (`oem115.inf`, `wch.cn`, `3.9.2024.9`).
