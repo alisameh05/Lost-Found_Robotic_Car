@@ -44,7 +44,6 @@ PLACEHOLDER_VALUES = frozenset({
 PORT_LOCK_TOKENS = (
     "access is denied",
     "permissionerror",
-    "could not open port",
     "port is busy",
     "resource busy",
     "in use",

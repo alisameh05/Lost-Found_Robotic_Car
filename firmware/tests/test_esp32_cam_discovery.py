@@ -6,7 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from firmware.esp32_cam_deploy.diagnostics import ExitCode, classify_esptool_failure
+from firmware.esp32_cam_deploy.diagnostics import ExitCode, classify_esptool_failure, is_port_lock_message
 from firmware.esp32_cam_deploy.discovery import (
     SerialPortInfo,
     detect_conflicting_processes,
@@ -150,6 +150,7 @@ def test_inspect_ch340_driver_and_conflicting_processes() -> None:
         driver_records=[
             {
                 "DeviceName": "USB-SERIAL CH340",
+                "DeviceID": r"USB\VID_1A86&PID_7523\5&5E7D000&0&1",
                 "DriverVersion": "3.9.2024.9",
                 "DriverDate": "2024-09-16",
                 "DriverProviderName": "wch.cn",
@@ -160,6 +161,8 @@ def test_inspect_ch340_driver_and_conflicting_processes() -> None:
     )
     assert drv is not None
     assert drv.driver_version == "3.9.2024.9"
+    assert drv.inf_name == "oem115.inf"
+    assert drv.device_id == r"USB\VID_1A86&PID_7523\5&5E7D000&0&1"
     assert drv.warning is not None and "3.9.2024.9" in drv.warning
 
     conflicts = detect_conflicting_processes(
@@ -183,3 +186,5 @@ def test_classify_esptool_failure_codes() -> None:
     assert classify_esptool_failure("A fatal error occurred: Failed to connect to ESP32: No serial data received.", 2)[0] == ExitCode.BOOTLOADER_BLOCKED
     assert classify_esptool_failure("Brownout detector was triggered", 1)[0] == ExitCode.BOOT_OR_POWER_FAULT
     assert classify_esptool_failure("Verify failed: digest mismatch", 1)[0] == ExitCode.FLASH_OR_VERIFY_FAILED
+    assert is_port_lock_message("could not open port 'COM5': FileNotFoundError(2, 'The system cannot find the file specified.')") is False
+    assert is_port_lock_message("could not open port 'COM5': PermissionError(13, 'Access is denied.')") is True

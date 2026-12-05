@@ -12,6 +12,8 @@ from firmware.esp32_cam_deploy.discovery import DiscoveryResult, SerialPortInfo,
 from firmware.esp32_cam_deploy.flasher import FlashResult
 from firmware.esp32_cam_deploy.serial_control import (
     BootloaderResult,
+    UartLivenessCapture,
+    UartLivenessResult,
     UartSniffResult,
     parse_boot_log,
 )
@@ -132,21 +134,49 @@ def test_cli_returns_distinct_exit_codes_for_fault_modes(tmp_path: Path, monkeyp
     monkeypatch.setattr(cli, "sniff_uart0", lambda port: UartSniffResult(False, True, 0, "", "Access is denied"))
     assert cli.run_cli(["--diagnose-only", "--log-dir", str(log_dir)], repo_root=repo) == int(ExitCode.PORT_LOCKED)
 
-    # 2. BOOTLOADER_BLOCKED (14)
+    # 2. BOOTLOADER_BLOCKED (14) including liveness probe, line_control_errors, and reopen_glitch_detected
     monkeypatch.setattr(cli, "sniff_uart0", lambda port: UartSniffResult(True, False, 0, ""))
     monkeypatch.setattr(cli, "compile_sketch", lambda **kw: _build_artifact(tmp_path))
+    liveness = UartLivenessResult(
+        classification="silent",
+        captures={
+            115200: UartLivenessCapture(115200, True, False, 0, ""),
+            74880: UartLivenessCapture(74880, True, False, 0, ""),
+        },
+        total_bytes=0,
+    )
     monkeypatch.setattr(
         cli,
         "enter_bootloader",
-        lambda **kw: BootloaderResult(False, None, "no-reset", hardware_blocked=True, error="No ROM sync"),
+        lambda **kw: BootloaderResult(
+            False,
+            None,
+            "no-reset",
+            hardware_blocked=True,
+            error="No ROM sync",
+            liveness_probe=liveness,
+            line_control_errors=["SetCommState failed (WinError 31)"],
+            reopen_glitch_detected=True,
+        ),
     )
+    blocked_report = tmp_path / "blocked-report.json"
     assert (
         cli.run_cli(
-            ["--wifi-ssid", "Net", "--wifi-password", "Password1", "--log-dir", str(log_dir)],
+            [
+                "--wifi-ssid", "Net",
+                "--wifi-password", "Password1",
+                "--log-dir", str(log_dir),
+                "--json-report", str(blocked_report),
+            ],
             repo_root=repo,
         )
         == int(ExitCode.BOOTLOADER_BLOCKED)
     )
+    blocked_payload = json.loads(blocked_report.read_text(encoding="utf-8"))
+    bl = blocked_payload["serial_diagnostics"]["bootloader"]
+    assert bl["liveness_probe"]["classification"] == "silent"
+    assert bl["line_control_errors"] == ["SetCommState failed (WinError 31)"]
+    assert bl["reopen_glitch_detected"] is True
 
     # 3. BOOT_OR_POWER_FAULT (16) on brownout
     monkeypatch.setattr(cli, "enter_bootloader", lambda **kw: BootloaderResult(True, "default", "default-reset"))
