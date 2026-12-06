@@ -128,8 +128,8 @@ class SearchController:
 
     def start(self) -> bool:
         with self._lock:
-            if self._state in (CANDIDATE,):
-                return False
+            if self._state in (SEARCHING, CANDIDATE):
+                return False  # already running (a restart would wipe reject suppression) or awaiting review
             self._state = SEARCHING
             self._streak = None
             self._suppressed.clear()

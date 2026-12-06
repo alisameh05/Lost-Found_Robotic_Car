@@ -79,3 +79,18 @@ def test_stream_url_refuses_public_hosts(monkeypatch):
         stream_url_for("http://example.com")
     with pytest.raises(ValueError):
         stream_url_for("https://192.168.1.5")
+
+
+def test_is_fresh_tracks_frame_age():
+    from camera_stream import CameraStream
+
+    t = [100.0]
+    stream = CameraStream(None, clock=lambda: t[0])
+    assert not stream.is_fresh()
+    stream._publish(jpeg(b"a"))
+    assert stream.is_fresh()
+    t[0] = 101.9
+    assert stream.is_fresh()
+    t[0] = 102.1
+    assert not stream.is_fresh()
+    assert not stream.status()["connected"]

@@ -215,13 +215,14 @@
       const last = det.last;
       $("detDetail").textContent = det.error ? det.error : last ? `${last.detections.length} box(es), ${last.latency_ms} ms, ${det.frames_scanned} frames` : "idle";
 
-      $("startBtn").disabled = !s.engine.prompt_set || st === "candidate";
+      $("startBtn").disabled = !s.engine.prompt_set || st === "candidate" || st === "searching";
       $("pauseBtn").disabled = st !== "searching";
       $("resumeBtn").disabled = st !== "paused";
       $("stopBtn").disabled = st === "idle";
       if (st === "searching") $("searchMsg").textContent = "Searching. Hold a finger gesture to drive; the car stops when a match appears.";
       else if (st === "paused") $("searchMsg").textContent = "Paused. Resume, then show 0 fingers before driving.";
       else if (st === "idle") $("searchMsg").textContent = "Set a reference photo and box, then start the search.";
+      if (s.drive_blocked) $("searchMsg").textContent = s.drive_blocked;
 
       const modal = $("modal");
       if (st === "candidate" && s.search.candidate) {

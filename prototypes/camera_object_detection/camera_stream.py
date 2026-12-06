@@ -176,6 +176,12 @@ class CameraStream:
         with self._lock:
             return self._frame
 
+    def is_fresh(self, max_age: float = 2.0) -> bool:
+        """True when a frame arrived within ``max_age`` seconds."""
+        with self._lock:
+            frame = self._frame
+            return frame is not None and 0 <= self._clock() - frame.at < max_age
+
     def status(self) -> dict[str, object]:
         with self._lock:
             frame = self._frame

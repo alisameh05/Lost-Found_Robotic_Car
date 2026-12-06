@@ -240,3 +240,13 @@ def test_consecutive_option_is_honoured(n):
     c = SearchController(match_conf=0.5, consecutive=n)
     c.start()
     assert (feed(c, [det()], n) is not None) and c.state == CANDIDATE
+
+
+def test_start_is_a_no_op_while_already_searching_and_keeps_reject_suppression():
+    c, _ = make()
+    c.start()
+    feed(c, [det()], 3)
+    assert c.reject()
+    assert not c.start()  # a stray second Start must not wipe the rejection
+    assert feed(c, [det()], 10) is None  # the rejected object is still suppressed
+    assert c.snapshot()["rejected"] == 1

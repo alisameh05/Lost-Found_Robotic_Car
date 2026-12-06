@@ -28,6 +28,8 @@ from backend.app.motion import DIRECTIONS, Direction  # noqa: E402
 LOGGER = logging.getLogger(__name__)
 
 PULSE_WINDOW = 0.3  # seconds a pulse stays valid; the Uno deadman is 600 ms
+STALE_AFTER = 0.3  # seconds without a processed webcam sample before a held move is revoked
+WATCHDOG_INTERVAL = 0.05
 RETRY_SECONDS = 0.5
 COMMAND_LOG = 40
 PREVIEW_BYTES = 200_000
@@ -167,7 +169,9 @@ class GestureDriver:
         self._allowed = drive_allowed
         self._open_camera, self._open_recognizer, self._encode = open_camera, open_recognizer, encode
         self._clock = clock
-        self._lock = threading.Lock()
+        # Re-entrant: halt() and process_pose() run link calls under the lock so a halt from another
+        # thread can never be followed by a pulse decided before it.
+        self._lock = threading.RLock()
         self._gate = DriveGate()
         self._stable = StableGesture()
         self._sequence = 0
@@ -181,6 +185,8 @@ class GestureDriver:
         self._preview_seq = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._watchdog: threading.Thread | None = None
+        self._last_input_at = clock()
 
     # --- control ---------------------------------------------------------------------------
 
@@ -189,38 +195,50 @@ class GestureDriver:
         with self._lock:
             self._gate.reset()
             self._stable = StableGesture()
-        try:
-            self._link.revoke(self._gate.generation, cause)
-        except OSError as exc:
-            LOGGER.warning("Revoke failed (%s); the Uno deadman still stops the car.", exc)
+            try:
+                self._link.revoke(self._gate.generation, cause)
+            except OSError as exc:
+                LOGGER.warning("Revoke failed (%s); the Uno deadman still stops the car.", exc)
 
     def process_pose(self, pose: Pose, now: float | None = None) -> tuple[str, str]:
-        """Run one recognized pose through stability, the gate and the link."""
+        """Run one recognized pose through stability, the gate and the link (atomically)."""
         at = self._clock() if now is None else now
-        allowed = self._allowed()
         with self._lock:
+            allowed = self._allowed()
             if allowed and not self._was_allowed:
                 self._stable = StableGesture()  # a fresh neutral + hold after every (re)start
             self._was_allowed = allowed
             self._sequence += 1
+            self._last_input_at = at
             intent, label = self._stable.accept(pose, at, self._sequence)
             action = self._gate.step(intent, allowed)
             generation = self._gate.generation
             self._intent, self._label = intent, label
             self._error = None
-        if action is not None:
+            if action is None:
+                return intent, label
             if action.kind == "pulse" and action.direction is not None:
                 failure = self._link.pulse(generation, action.direction, at + PULSE_WINDOW)
                 if failure:
                     self.halt(failure)
-                with self._lock:
-                    self._link_error = f"Car link: {failure}" if failure else None
+                self._link_error = f"Car link: {failure}" if failure else None
             else:
                 try:
                     self._link.revoke(generation, action.cause)
                 except OSError as exc:
                     LOGGER.warning("Revoke failed (%s)", exc)
-        return intent, label
+            return intent, label
+
+    def check_stale(self, now: float | None = None) -> bool:
+        """Revoke a held move when webcam input stalls (a hung read or recognizer raises nothing)."""
+        at = self._clock() if now is None else now
+        with self._lock:
+            if self._gate.direction is None or at - self._last_input_at <= STALE_AFTER:
+                return False
+            self.halt("InputUnavailable")
+            self._intent, self._label = "invalid", "Gesture input stalled"
+            self._error = "Webcam or recognizer stopped producing samples"
+            return True
 
     def process_unavailable(self, reason: str) -> None:
         """Webcam or recognizer failure: stop the car and report."""
@@ -236,12 +254,19 @@ class GestureDriver:
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="gesture-driver", daemon=True)
             self._thread.start()
+            self._watchdog = threading.Thread(target=self._watch, name="gesture-watchdog", daemon=True)
+            self._watchdog.start()
+
+    def _watch(self) -> None:
+        while not self._stop.wait(WATCHDOG_INTERVAL):
+            self.check_stale()
 
     def close(self) -> None:
         self._stop.set()
         self.halt("Shutdown")
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
+        for thread in (self._thread, self._watchdog):
+            if thread is not None:
+                thread.join(timeout=3.0)
         self.halt("Shutdown")
 
     def _run(self) -> None:
@@ -288,6 +313,6 @@ class GestureDriver:
                 "intent": self._intent,
                 "label": self._label,
                 "permission": self._gate.permission,
-                "driving_allowed": self._was_allowed,
+                "driving_allowed": bool(self._allowed()),
                 "error": self._link_error or self._error,
             }

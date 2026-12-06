@@ -299,11 +299,22 @@ class Runtime:
             open_recognizer = lambda: webcam.open_hand_landmarker(ASSETS_DIR)  # noqa: E731
             encode = webcam.encode_preview
         self.driver = GestureDriver(
-            self.link, self.controller.driving_allowed,
+            self.link, self.drive_allowed,
             open_camera=open_camera, open_recognizer=open_recognizer, encode=encode,
         )
         self.runner = DetectionRunner(ENGINE, self.camera, self.controller, _decode_image_bytes)
         self._proximity: tuple[float, int | None] | None = None
+
+    def drive_blocked_reason(self) -> str | None:
+        """Why gestures cannot drive right now, or None. A search needs a live robot camera."""
+        if not self.controller.driving_allowed():
+            return None  # not searching: not a fault, nothing to report
+        if not self.camera.is_fresh():
+            return "Robot camera stream is stale: driving is blocked until frames resume."
+        return None
+
+    def drive_allowed(self) -> bool:
+        return self.controller.driving_allowed() and self.camera.is_fresh()
 
     def start(self) -> None:
         self.link.start()
@@ -346,6 +357,7 @@ class Runtime:
             car["log"] = [{"t": round(t, 2), "cmd": c} for t, c in list(log)[-12:]]
         return {
             "prototype": PROTOTYPE_LABEL,
+            "drive_blocked": self.drive_blocked_reason(),
             "search": self.controller.snapshot(),
             "gesture": self.driver.status(),
             "car": car,
@@ -384,6 +396,7 @@ class Runtime:
 ENGINE = PrototypeYoloeEngine()
 RUNTIME: Runtime | None = None
 STREAM_BOUNDARY = "frame"
+STREAM_KEEPALIVE_SECONDS = 1.0
 
 
 class PrototypeHandler(BaseHTTPRequestHandler):
@@ -413,25 +426,34 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")  # tell the client not to reuse this socket
         self.end_headers()
         self.wfile.write(body)
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
 
+    def _consume_body(self) -> None:
+        """Read the whole request body up front so no error path leaves bytes on a kept-alive socket."""
+        self._body: bytes | None = b""
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_JSON_BYTES:
+            self._body = None
+            self.close_connection = True  # unread body: do not reuse this connection
+        elif length:
+            self._body = self.rfile.read(length)
+
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0 or length > MAX_JSON_BYTES:
+        if not self._body:
             raise ValueError("Invalid or oversized JSON request body.")
-        parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+        parsed = json.loads(self._body.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("Expected JSON object.")
         return parsed
-
-    def _drain_body(self) -> None:
-        length = int(self.headers.get("Content-Length") or "0")
-        if 0 < length <= MAX_JSON_BYTES:
-            self.rfile.read(length)
 
     def _stream_mjpeg(self, next_frame: Any) -> None:
         self.send_response(HTTPStatus.OK)
@@ -441,17 +463,22 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         last = 0
+        last_write = time.monotonic()
         try:
             while not self.runtime.stopping.is_set():
                 item = next_frame(last)
                 if item is None:
                     time.sleep(0.03)
+                    if time.monotonic() - last_write >= STREAM_KEEPALIVE_SECONDS:
+                        self.wfile.write(b"\r\n")  # raises OSError once the browser has gone away
+                        last_write = time.monotonic()
                     continue
                 last, jpeg = item
                 self.wfile.write(
                     f"--{STREAM_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode(),
                 )
                 self.wfile.write(jpeg)
+                last_write = time.monotonic()
                 self.wfile.write(b"\r\n")
         except OSError:
             return  # the browser closed the stream
@@ -504,25 +531,26 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
     def do_POST(self) -> None:
+        self._consume_body()
         if not self._origin_ok():
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host or origin."})
             return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/api/prompt/clear":
-            self._drain_body()
             self.runtime.controller.stop()
             ENGINE.clear_prompt()
             self._send_json(HTTPStatus.OK, {"ok": True, **ENGINE.status()})
         elif path == "/api/prompt":
             try:
                 body = self._read_json()
-                self.runtime.controller.stop()
                 result = ENGINE.set_prompt(
                     image_data_url=str(body.get("image_base64") or ""),
                     roi_xywh=list(body.get("roi") or []),
                     model_name=str(body.get("model") or self.runtime.settings.model),
                     label=str(body.get("label") or "target"),
                 )
+                self.runtime.controller.stop()  # the target changed: end the old search only on success
                 self.runtime.controller.label = ENGINE.prompt_label
             except Exception as exc:  # noqa: BLE001 - report any validation/model error to the UI
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -559,7 +587,6 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             "search/start", "search/pause", "search/resume", "search/stop",
             "candidate/confirm", "candidate/reject", "estop",
         ):
-            self._drain_body()
             status, payload = self.runtime.action(path[5:])
             self._send_json(status, payload)
         else:
@@ -567,7 +594,9 @@ class PrototypeHandler(BaseHTTPRequestHandler):
 
 
 class PrototypeServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second server bind a port that is already listening, so two
+    # prototypes would silently share it. Keep it off so a busy port fails loudly.
+    allow_reuse_address = False
     daemon_threads = True
 
 
@@ -610,8 +639,14 @@ def main(argv: list[str] | None = None) -> None:
     if _backend_running():
         print("WARNING: something is listening on 127.0.0.1:8000 (the real backend?). It may own the "
               "webcam and HC-05; stop it first or this prototype will conflict.")
+    try:
+        server = PrototypeServer((DEFAULT_HOST, settings.port), PrototypeHandler)
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot listen on {DEFAULT_HOST}:{settings.port} ({exc}). Another server (for example an older "
+            f"prototype) is using that port; stop it or pass --port <free port>.",
+        ) from exc
     RUNTIME = Runtime(settings)
-    server = PrototypeServer((DEFAULT_HOST, settings.port), PrototypeHandler)
     print(f"Server: http://{DEFAULT_HOST}:{settings.port}/  (car: "
           f"{'SIMULATED' if settings.sim_car else 'HC-05 BLE'}, gestures: {'on' if settings.use_webcam else 'off'})")
     print(f"YOLOE device={ENGINE.device} models={ENGINE.available_models} camera={settings.camera_url}")
