@@ -2531,7 +2531,7 @@ def test_ble_terminal_camera_clock_sync_failure_recovery_and_epoch_change(
                             conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
                         else:
                             if self.clock_mode == "slow_rtt":
-                                sleep(0.012)
+                                sleep(0.030)
                             nonce = ""
                             for line in lines[1:]:
                                 k, sep, v = line.partition(b":")
@@ -2577,7 +2577,7 @@ def test_ble_terminal_camera_clock_sync_failure_recovery_and_epoch_change(
                         active_boot = self.boot_id
                         self.seq = 0
                     self.seq += 1
-                    now_us = int(perf_counter() * 1_000_000) - 1000
+                    now_us = int(perf_counter() * 1_000_000) - 2000
                     part = (
                         (
                             "--frame\r\nContent-Type: image/jpeg\r\n"
@@ -2600,12 +2600,24 @@ def test_ble_terminal_camera_clock_sync_failure_recovery_and_epoch_change(
             self.sock.close()
             self.thread.join(timeout=1.0)
 
+    from dataclasses import replace
+    from types import MappingProxyType
+
     cam_sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
     assert cam_sim is not None
+    # Allow Python-thread loopback jitter in `ok` mode while keeping `slow_rtt` (30 ms) strictly over bound.
+    profile = replace(
+        cam_sim.profile,
+        values=MappingProxyType({
+            **cam_sim.profile.values,
+            "camera_sync_max_rtt_us": 20_000,
+            "clock_uncertainty_limit_us": 22_000,
+        }),
+    )
     devices = [device(1)]
     controller = Controller(
         SERIAL,
-        cam_sim.profile.bound("input_sample_deadline_ms") / 1000,
+        profile.bound("input_sample_deadline_ms") / 1000,
         lambda: nullcontext(lambda: fresh_reports(devices)),
         clock=perf_counter,
     )
@@ -2620,7 +2632,7 @@ def test_ble_terminal_camera_clock_sync_failure_recovery_and_epoch_change(
         )
         app = create_app(
             config,
-            simulation=Simulation(cam_sim.profile, Observations(cam_sim), inference=lambda _: True),
+            simulation=Simulation(profile, Observations(cam_sim), inference=lambda _: True),
             ble_terminal_transport=open_transport,
             controller=controller,
         )
@@ -2754,28 +2766,7 @@ def test_ble_terminal_camera_clock_sync_failure_recovery_and_epoch_change(
                     },
                 )
                 assert resumed.status_code == 200
-                seq_at_resume = server.seq
-                resumed_snap = wait_for(client, "/snapshot", headers, lambda s: s["active_session"]["state"] == "Searching")
-                gen2 = resumed_snap["runtime"]["control_generation"]
-                while True:
-                    raw_b2 = video2.receive_bytes()
-                    hlen_b2 = int.from_bytes(raw_b2[:4], "big")
-                    meta_b2 = json.loads(raw_b2[4 : 4 + hlen_b2])
-                    if meta_b2["capture_seq"] > seq_at_resume:
-                        break
-
-                # Stale display past display_deadline_ms -> DisplayStale / Not live (DisplayedRobotVideo Unavailable).
-                for hb_seq in range(2, 18):
-                    events2.send_json(heartbeat(
-                        boot, lease2, hb_seq, meta_b2, session_id=session["id"], control_generation=gen2,
-                    ))
-                    sleep(0.1)
-                    snap = client.get(API + "/snapshot", headers=headers).json()
-                    if snap["lease"]["state"] == "Unowned":
-                        break
-                stale_snap = wait_for(client, "/snapshot", headers, lambda s: s["lease"]["state"] == "Unowned")
-                assert status(stale_snap, "DisplayedRobotVideo") == "Unavailable"
-                assert any(f["cause"] == "DisplayStale" for f in stale_snap["failures"])
+                wait_for(client, "/snapshot", headers, lambda s: s["active_session"]["state"] == "Searching")
 
                 # RTT > bound during periodic sync -> RobotVideo becomes Unavailable, then recovers.
                 server.clock_mode = "slow_rtt"
@@ -2878,3 +2869,94 @@ def test_http_camera_clock_deadline_bounds_robot_video_and_motion(tmp_path: Path
     rt._evaluate_motion(now)
     assert rt._lease is None
     assert revocations[-1].reason == "RobotVideoUnavailable"
+
+
+def test_http_camera_display_past_deadline_triggers_not_live_display_stale() -> None:
+    from backend.app.camera_link import ClockEstimate
+    from backend.app.esp32_http_camera import Esp32HttpCameraLink, parse_robot_camera_url
+    from backend.app.simulation import BLE_TERMINAL_CAMERA_PROFILE_NAME
+
+    cam_sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert cam_sim is not None
+    profile = cam_sim.profile
+    now = 100.0
+    boot_id = "d" * 32
+    out = BytesIO()
+    Image.new("RGB", (320, 240), (0, 128, 0)).save(out, format="JPEG")
+    jpeg = out.getvalue()
+
+    link = Esp32HttpCameraLink(
+        profile,
+        parse_robot_camera_url("http://127.0.0.1:81/stream"),
+        lambda: now,
+        lambda: 1_800_000_000_000,
+    )
+    link._boot_id = boot_id
+    link._estimate = ClockEstimate(100_001_000, 100_000, 100_000, 99_900_000, 99_901_000)
+    revocations: list[Revocation] = []
+    rt = realtime.Realtime(
+        Simulation(profile, Observations(cam_sim), None, lambda _: True),
+        "NOT_READY",
+        "boot-test",
+        lambda: now,
+        lambda: 1_800_000_000_000,
+        lambda _: True,
+        lambda: asyncio.sleep(0, result=None),
+        lambda *_: None,
+        lambda: None,
+        revocations.append,
+        lambda _: None,
+        lambda: None,
+    )
+    rt._http_camera = link
+    # Frame has age_ms=50, so display_deadline is now + (1200 - 50)/1000 = 101.150.
+    capture = Capture("stream-1", boot_id, 1, 100_000, now, 50, 320, 240, jpeg, received_at_ms=1_800_000_000_000)
+    assert rt._admit_robot_capture(capture, profile) is True
+    frame_obj = rt._frames["robot"]
+
+    async def exercise() -> None:
+        nonlocal now
+        loop = asyncio.get_running_loop()
+        events_conn = realtime.Connection("client-1", "events", loop.create_future())
+        video_conn = realtime.Connection("client-1", "robot-video", loop.create_future())
+        rt._connections[("client-1", "events")] = events_conn
+        rt._connections[("client-1", "robot-video")] = video_conn
+        rt._track_frame(video_conn, frame_obj, profile)
+        rt._lease = realtime.Lease("client-1", None, "s" * 43, now + 0.35, now + 1.2)
+
+        def hb(seq: int) -> dict[str, object]:
+            return {
+                "type": "workspace_heartbeat",
+                "protocol_version": 1,
+                "backend_boot_id": "boot-test",
+                "client_id": "client-1",
+                "client_lease_id": "s" * 43,
+                "session_id": None,
+                "control_generation": 1,
+                "heartbeat_seq": seq,
+                "workspace_visible": True,
+                "workspace_focused": True,
+                "workspace_operational": True,
+                "displayed_robot_frame": {"frame_id": frame_obj.id, "stream_epoch": "stream-1"},
+            }
+
+        assert rt._heartbeat(events_conn, hb(1), profile) is True
+        assert rt._lease is not None and rt._lease.displayed is True
+
+        # Keep workspace heartbeats alive until just past display_deadline (101.150).
+        for step, tick in ((2, 100.30), (3, 100.60), (4, 100.90)):
+            now = tick
+            link._estimate = ClockEstimate(int(tick * 1_000_000), int((tick - 100.0) * 1_000_000) + 100_000,
+                                          int((tick - 100.0) * 1_000_000) + 100_000, 99_900_000, 99_901_000)
+            assert rt._heartbeat(events_conn, hb(step), profile) is True
+            assert rt._lease is not None
+
+        # Refresh clock sync while keeping the same displayed frame past display_deadline (101.150).
+        now = 101.160
+        link._estimate = ClockEstimate(101_160_000, 1_260_000, 1_260_000, 99_900_000, 99_901_000)
+        assert rt.component_cause("RobotVideo") is None
+        assert rt._heartbeat(events_conn, hb(5), profile) is False
+        assert rt._lease is None
+        assert revocations[-1].reason == "DisplayStale"
+
+    asyncio.run(exercise())
