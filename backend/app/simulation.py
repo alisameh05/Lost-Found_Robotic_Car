@@ -242,6 +242,58 @@ def dimensions_allowed(profile: QualificationProfile, width: int, height: int) -
             and width * height <= profile.bound("max_frame_pixels"))
 
 
+def validate_jpeg_header(
+    jpeg: bytes, profile: QualificationProfile, expected: tuple[int, int] | None = None,
+) -> Sample:
+    """Validate JPEG bounds and parse marker segments up to SOS without full pixel decode."""
+    length = len(jpeg)
+    if (
+        length < 10
+        or length + 4 >= profile.bound("max_frame_bytes")
+        or not jpeg.startswith(b"\xff\xd8")
+        or not jpeg.endswith(b"\xff\xd9")
+    ):
+        raise ValueError("The fixture is not a bounded JPEG.")
+    offset = 2
+    dimensions: tuple[int, int] | None = None
+    sos_seen = False
+    limit = length - 2
+    while offset < limit:
+        if jpeg[offset] != 0xFF:
+            raise ValueError("Malformed JPEG marker alignment.")
+        offset += 1
+        while offset < limit and jpeg[offset] == 0xFF:
+            offset += 1
+        if offset >= limit:
+            raise ValueError("Truncated JPEG marker.")
+        marker = jpeg[offset]
+        offset += 1
+        if marker in (0x00, 0x01, 0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or offset + 2 > limit:
+            raise ValueError("Malformed JPEG marker segment.")
+        size = int.from_bytes(jpeg[offset : offset + 2], "big")
+        end = offset + size
+        if size < 2 or end > limit:
+            raise ValueError("Malformed JPEG segment length.")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if dimensions is not None or size < 8:
+                raise ValueError("Malformed or duplicate JPEG SOF segment.")
+            height = int.from_bytes(jpeg[offset + 3 : offset + 5], "big")
+            width = int.from_bytes(jpeg[offset + 5 : offset + 7], "big")
+            dimensions = (width, height)
+        if marker == 0xDA:
+            if dimensions is None or end >= limit:
+                raise ValueError("JPEG SOS marker missing valid SOF or scan data.")
+            sos_seen = True
+            break
+        offset = end
+    if not sos_seen or dimensions is None:
+        raise ValueError("JPEG is missing SOF or SOS marker.")
+    width, height = dimensions
+    if not dimensions_allowed(profile, width, height) or (expected is not None and dimensions != expected):
+        raise ValueError("The JPEG dimensions exceed the profile or do not match its metadata.")
+    return Sample(jpeg, width, height)
+
+
 def read_sample(jpeg: bytes, profile: QualificationProfile, expected: tuple[int, int] | None = None) -> Sample:
     if len(jpeg) + 4 >= profile.bound("max_frame_bytes") or not jpeg.endswith(b"\xff\xd9"):
         raise ValueError("The fixture is not a bounded JPEG.")

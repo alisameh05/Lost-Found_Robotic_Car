@@ -88,7 +88,9 @@ def test_cli_full_success_redacts_secrets_and_prints_launch_command(tmp_path: Pa
             True,
             parse_boot_log(
                 "ESP32-CAM Serial Terminal HTTP/MJPEG starting...\n"
-                "Camera sensor PID: 0x2145 (PSRAM: yes)\n"
+                "Camera sensor PID: 0x0026 (PSRAM: yes)\n"
+                "Camera config: resolution=640x480, pixel_format=JPEG, jpeg_quality=14, fb_count=2, "
+                "boot_id=0123456789abcdef0123456789abcdef\n"
                 "Wi-Fi connected. IP: 192.168.1.77\n"
                 "Preview page: http://192.168.1.77/\n"
                 "Single JPEG: http://192.168.1.77/capture\n"
@@ -100,8 +102,10 @@ def test_cli_full_success_redacts_secrets_and_prints_launch_command(tmp_path: Pa
         cli,
         "validate_camera_endpoints",
         lambda ip, **kw: EndpointValidationResult(
-            True, ip, True, True, 12000, (320, 240), True, 2, True, (320, 240),
+            True, ip, True, True, 38400, (640, 480), True, 5, True, (640, 480),
             f"http://{ip}:81/stream", f"http://{ip}/capture", [],
+            stream_fps=20.0, stream_frame_min_bytes=36000, stream_frame_median_bytes=38400.0,
+            stream_frame_max_bytes=41000,
         ),
     )
 

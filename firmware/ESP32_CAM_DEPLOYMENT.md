@@ -71,6 +71,21 @@ The presence of a WCH CH340 USB-UART bridge does **not** guarantee functional so
 - Full-flash erasure (`erase-flash` / `-e`) is never executed unless both `-AllowFullErase` and `-ConfirmFullErase` are passed.
 - Passive UART0 monitoring always sets `dtr = False` and `rts = False` **before** calling `serial.open()` to prevent unintended Win32 `SetCommState` resets.
 
+## Verified Hardware Bench Record (2026-12-06 — Ticket #137 OV2640 Hardware-JPEG VGA / COM5 — PASSED)
+
+> **Device Evidence Label:** Real ESP32-CAM (`OV2640` + `ESP32-CAM-MB`) hardware measurements below are device deployment evidence, distinct from fixture/simulator checks. Wi-Fi credentials were injected transiently outside Git and redacted from all logs and reports.
+
+- **Target Host & Toolchain:** Windows 11 Pro, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).
+- **Discovered Programmer & Driver:** `USB-SERIAL CH340 (COM5)` (`USB\VID_1A86&PID_7523\5&5E7D000&0&5`, `Status=OK`, `ConfigManagerErrorCode=0`), signed WCH driver `ch341ser.inf` (`oem115.inf`, `wch.cn`, `3.9.2024.9`).
+- **Target Chip & MAC:** `ESP32-D0WD-V3 (revision v3.1)`, `40MHz` crystal, MAC `84:1f:e8:69:58:e4`.
+- **Compilation (`esp32:esp32:esp32cam`):** Staged compilation succeeded outside Git (`1,046,816` bytes / `3,145,728` max, `dio`, `80m`, `4MB`, `-DBOARD_HAS_PSRAM`, AI Thinker GPIO pins verified, app SHA-256 `51b8a403fa60b2b8600828c3fb92fffb3f59b13c7af9fbb6c7bec151f6aa6fc3`, `credential_source: environment`).
+- **Flash & Post-Upload Boot (`esptool_default_reset` → `esptool_run_hard_reset`):** Synced, flashed, and verified across all 4 segments at `115200` baud; booted cleanly into normal SPI flash boot (`psram_found: true`, `camera_sensor_pid: 0x0026`, `JPEG_QUALITY = 14`, `FRAMESIZE_VGA`, `fb_count = 2`, `CAMERA_GRAB_LATEST`, zero brownout/WDT loops, Wi-Fi IP `192.168.1.152`).
+- **Live Wi-Fi HTTP/MJPEG & Backend SOF Validation (`Exit 0` / `SUCCESS`):**
+  - `GET http://192.168.1.152/` → HTTP `200`, `text/html`, reported sensor PID, `640x480`, quality `14`, PSRAM `yes`, and 32-hex boot ID (`index_ok: true`).
+  - `GET http://192.168.1.152/capture` → HTTP `200`, `image/jpeg`, `12,868` bytes, `640x480` (`capture_ok: true`).
+  - `GET http://192.168.1.152:81/stream` → HTTP `200`, `multipart/x-mixed-replace`, `5` verified `640x480` frames, measured `16.0` fps, frame bytes `12,727` min / `12,911.0` median / `12,970` max (well under the `131,072`-byte total frame envelope limit; `stream_ok: true`).
+  - `backend.app.esp32_http_camera.Esp32HttpCameraLink` → admitted live `640x480` VGA frame via bounded JPEG SOF validation (`backend_link_ok: true`).
+
 ## Verified Hardware Bench Record (2026-12-05 — OV2640 + ESP32-CAM-MB / COM8 — PASSED)
 
 - **Target Host & Toolchain:** Windows 11 Pro, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).

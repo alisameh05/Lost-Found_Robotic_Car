@@ -128,3 +128,55 @@ test("invokes expired when the displayed frame passes its display deadline", asy
   expect(expired).toHaveBeenCalledOnce();
   display.reset();
 });
+
+test("parses and presents 640x480 VGA robot frames within the VGA profile", async () => {
+  const vgaProfile = {
+    ...fixtureProfile,
+    profile_id: "ble-terminal-camera-v1",
+    max_header_bytes: 2048,
+    max_frame_bytes: 131_072,
+    max_frame_width: 640,
+    max_frame_height: 480,
+    max_frame_pixels: 307_200,
+    display_deadline_ms: 1200,
+    capture_age_limit_ms: 1500,
+  };
+  const vgaBytes = new Uint8Array(jpeg);
+  const sof = vgaBytes.findIndex((_, i) => i + 8 < vgaBytes.length && vgaBytes[i] === 0xff && vgaBytes[i + 1] === 0xc0);
+  expect(sof).toBeGreaterThan(-1);
+  const view = new DataView(vgaBytes.buffer, vgaBytes.byteOffset, vgaBytes.byteLength);
+  view.setUint16(sof + 5, 480);
+  view.setUint16(sof + 7, 640);
+
+  const vgaMeta = { ...metadata, width: 640, height: 480, frame_id: "vga-robot-1", capture_seq: 1 };
+  const envelope = encodeFrame(vgaMeta, vgaBytes);
+
+  expect(parseFrameEnvelope(envelope, fixtureProfile, "robot")).toBeNull();
+  const parsed = parseFrameEnvelope(envelope, vgaProfile, "robot");
+  expect(parsed).not.toBeNull();
+  expect(parsed!.metadata.width).toBe(640);
+  expect(parsed!.metadata.height).toBe(480);
+
+  const decodedImage = { width: 640, height: 480, close: vi.fn() };
+  const decode = vi.fn(async () => decodedImage);
+  const present = vi.fn(() => true);
+  const changed = vi.fn();
+  const display = openFrameDisplay({
+    profile: vgaProfile,
+    source: "robot",
+    serverTime: () => sampleTime,
+    monotonic: () => 0,
+    decode,
+    present,
+    changed,
+    epochChanged() {},
+  });
+
+  display.receive(envelope);
+  await Promise.resolve();
+  expect(decode).toHaveBeenCalledOnce();
+  expect(present).toHaveBeenCalledExactlyOnceWith(decodedImage, expect.objectContaining({ frame_id: "vga-robot-1" }));
+  expect(changed).toHaveBeenLastCalledWith(true);
+  expect(display.displayedFrame()).toEqual({ frame_id: "vga-robot-1", stream_epoch: vgaMeta.stream_epoch });
+  display.reset();
+});
