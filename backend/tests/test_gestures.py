@@ -66,3 +66,18 @@ def test_distant_same_handed_observation_cannot_inherit_neutral_or_a_hold() -> N
     assert stability.accept(far_away, 1.11, 3)[0] == "invalid"
     assert stability.accept(far_away, 1.22, 4)[0] == "forward"
     assert stability.accept(one, 1.26, 5)[0] == "invalid"
+
+
+def test_stability_tolerates_ten_fps_laptop_capture_cadence_and_still_rejects_gaps() -> None:
+    stability = StableGesture()
+    zero = classify((hand(0),), 640, 480)
+    one = classify((hand(1),), 640, 480)
+    for seq, at, pose, expected in [
+        (1, 1.000, zero, "invalid"),
+        (2, 1.110, zero, "neutral"),
+        (3, 1.235, one, "settling"),
+        (4, 1.350, one, "forward"),
+        (5, 1.475, one, "forward"),
+        (6, 1.700, one, "invalid"),
+    ]:
+        assert stability.accept(pose, at, seq)[0] == expected

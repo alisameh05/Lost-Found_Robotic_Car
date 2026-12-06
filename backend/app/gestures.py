@@ -6,7 +6,7 @@ from math import dist, isfinite
 from .motion import Intent, gesture_intent
 
 CONFIDENCE = 0.70
-MAX_GAP = 0.12
+MAX_GAP = 0.20
 NEUTRAL_TIME = 0.06
 HOLD_TIME = 0.09
 
