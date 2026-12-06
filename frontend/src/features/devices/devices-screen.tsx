@@ -8,12 +8,12 @@ import layout from "@/components/layout/support-page.module.css";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Notice } from "@/components/ui/feedback";
 import { DeletionNotice, recordsConnection, useEligibleSearchSetup, useRefreshRuntime, useRuntime, useRuntimeView } from "@/features/runtime";
-import type { Component, ControlMode, FrontendProfile, Health } from "@/generated/api-v1";
+import type { Component, ComponentName, ControlMode, FrontendProfile, Health } from "@/generated/api-v1";
 import { localSearchPaths } from "@/lib/config";
 import { searchSetupHref, supportHref, type SearchSetupContext } from "@/lib/search-setup-context";
 import { InactiveInput, observedDevicePath, PathRow, ProximityAdvisory } from "./device-observations";
 import styles from "./devices.module.css";
-import { describeDeviceReadiness, deviceReadinessView, modeLabels } from "./readiness-summary";
+import { deviceReadinessView, modeLabels, type DeviceReadinessSummary } from "./readiness-summary";
 
 const connectionAndMatchingComponents = new Set<Component["component"]>(["Command", "RobotVideo", "AI"]);
 
@@ -22,7 +22,7 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   disconnected?: boolean;
   health?: Health;
   snapshotFailed: boolean;
-  summary: ReturnType<typeof describeDeviceReadiness>;
+  summary: DeviceReadinessSummary;
   mode: ControlMode;
   compact?: boolean;
   profile?: FrontendProfile;
@@ -50,6 +50,14 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   }
 
   const label = modeLabels[mode];
+  if (summary.awaitingSetup?.length) {
+    // Idle with every hardware and service path Ready: workspace checks are waiting for Search Setup, not failing.
+    return <Notice title={`${label} hardware ready`} tone="info">
+      {compact ? "Open Search Setup to confirm the workspace checks."
+        : <>All hardware and service paths report Ready. Open Search Setup for a Lost object and acquire control
+          {" "}to confirm {summary.awaitingSetup.map((component) => observedDevicePath(component, profile).label).join(" and ")}.</>}
+    </Notice>;
+  }
   if (summary.status === "Unavailable") {
     const first = summary.unavailable[0];
     const workspaceOnly = summary.unavailable.every(
@@ -70,12 +78,14 @@ export function ReadinessNotice({ loading, disconnected, health, snapshotFailed,
   </Notice>;
 }
 
-function PathList({ observations, profile }: {
+function PathList({ observations, profile, awaitingSetup }: {
   observations: Component[];
   profile?: FrontendProfile;
+  awaitingSetup?: readonly ComponentName[];
 }) {
   return <ul className={styles.paths}>{observations.map((observation) =>
-    <PathRow key={observation.component} observation={observation} profile={profile} />)}</ul>;
+    <PathRow key={observation.component} observation={observation} profile={profile}
+      awaitingSetup={awaitingSetup?.includes(observation.component)} />)}</ul>;
 }
 
 export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
@@ -173,7 +183,8 @@ export function DevicesScreen({ setup }: { setup?: SearchSetupContext }) {
               </div>
               <div>
                 <h3>Shared application prerequisites</h3>
-                <PathList observations={summary.shared.filter(({ component }) => !connectionAndMatchingComponents.has(component))} />
+                <PathList observations={summary.shared.filter(({ component }) => !connectionAndMatchingComponents.has(component))}
+                  awaitingSetup={summary.awaitingSetup} />
                 <p className={styles.muted}>
                   Displayed robot video and Search workspace are workspace-scoped checks that turn Ready after opening Search Setup for a Lost object and acquiring control.
                 </p>

@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { useEligibleSearchSetup, useRefreshRuntime, useRuntime, useRuntimeView } from "@/features/runtime";
-import type { Component, FrontendProfile, Proximity, Snapshot } from "@/generated/api-v1";
+import type { Component, FrontendProfile, Proximity, Session, Snapshot } from "@/generated/api-v1";
 import { DevicesScreen } from "./devices-screen";
 
 vi.mock("@/features/runtime", async (importOriginal) => ({
@@ -127,6 +127,104 @@ test("pure simulation profiles preserve Simulated proximity labeling on Devices"
   expect(screen.getByText("Simulated robot video")).toBeTruthy();
 });
 
+const notReady = (component: Component["component"]): Component => ({ component, status: "Unavailable", cause_codes: ["NOT_READY"] });
+const idleWorkspace: Component[] = [
+  ready("Backend"), ready("Storage"), ready("Command"), ready("RobotVideo"), notReady("DisplayedRobotVideo"),
+  ready("Webcam"), ready("Controller"), ready("AI"), notReady("Workspace"), ready("QualificationProfile"),
+];
+const clearProximity: Proximity = {
+  state: "Clear", warning_latched: false, distance_mm: 450, sample_seq: 3, source_epoch: "ble-terminal-1", observed_at_ms: time,
+};
+
+function setupReadiness(components: Component[], activeSession: Session | null = null) {
+  const profile = makeProfile("ble-terminal-camera-v1");
+  const base = makeSnapshot(profile, clearProximity);
+  const snapshot: Snapshot = {
+    ...base,
+    active_session: activeSession,
+    runtime: { ...base.runtime, effective_session_state: activeSession?.state ?? null },
+    readiness: { ...base.readiness, components: components as Snapshot["readiness"]["components"] },
+  };
+  vi.mocked(useRuntimeView).mockReturnValue({
+    loading: false,
+    recordsMode: true,
+    connected: true,
+    profile,
+    health: {
+      backend_boot_id: "boot",
+      process_status: "Healthy",
+      initialization: "Ready",
+      storage_integrity: "Healthy",
+      active_session_state: activeSession?.state === "Paused" ? "Paused" : activeSession ? "Searching" : null,
+      operational_state: activeSession?.state === "Paused" ? "Paused" : activeSession ? "Searching" : "Idle",
+      readiness: snapshot.readiness,
+    },
+    snapshot,
+  });
+  vi.mocked(useRuntime).mockReturnValue(null);
+  vi.mocked(useRefreshRuntime).mockReturnValue(vi.fn());
+  vi.mocked(useEligibleSearchSetup).mockReturnValue({ context: undefined, checking: false });
+}
+
+function prerequisites() {
+  return screen.getByRole("heading", { name: "Shared application prerequisites" }).parentElement as HTMLElement;
+}
+
+function pathSummary(name: string) {
+  return within(prerequisites()).getByText(name, { exact: true }).closest("summary") as HTMLElement;
+}
+
+test("idle Devices with Ready hardware shows workspace checks as awaiting setup, not red failures", () => {
+  setupReadiness(idleWorkspace);
+  render(<DevicesScreen />);
+  const status = screen.getByRole("status");
+  expect(status.textContent).toContain("Gestures hardware ready");
+  expect(status.textContent).toContain("Open Search Setup for a Lost object and acquire control");
+  expect(status.textContent).not.toContain("requirements unavailable");
+  expect(status.querySelector(".notice.tone-info")).not.toBeNull();
+  expect(status.querySelector(".tone-danger")).toBeNull();
+  for (const name of ["Displayed robot video", "Search workspace"]) {
+    const summary = pathSummary(name);
+    expect(summary.textContent).toContain("Awaiting setup");
+    expect(summary.textContent).not.toContain("Unavailable");
+    expect(summary.querySelector(".status-badge.tone-danger")).toBeNull();
+    expect(summary.querySelector(".status-badge.tone-info")).not.toBeNull();
+  }
+  expect(prerequisites().querySelector(".status-badge.tone-danger")).toBeNull();
+});
+
+test.each(["Searching", "Paused"] as const)("an active %s search keeps red workspace Unavailable badges and a danger notice", (state) => {
+  const active = {
+    id: "active-search", object_id: "wallet", state, end_reason: null, control_mode: "Gestures",
+    started_at_ms: time - 1000, ended_at_ms: null, revision: 1, pause_causes: [],
+  } as Session;
+  setupReadiness(idleWorkspace, active);
+  render(<DevicesScreen />);
+  const status = screen.getByRole("status");
+  expect(status.textContent).toContain("Gestures requirements unavailable");
+  expect(status.textContent).toContain("Hardware paths are Ready");
+  expect(status.querySelector(".notice.tone-danger")).not.toBeNull();
+  for (const name of ["Displayed robot video", "Search workspace"]) {
+    const summary = pathSummary(name);
+    expect(summary.textContent).toContain("Unavailable");
+    expect(summary.textContent).not.toContain("Awaiting setup");
+    expect(summary.querySelector(".status-badge.tone-danger")).not.toBeNull();
+  }
+});
+
+test.each(["Command", "Storage", "Webcam"] as const)("an idle %s failure keeps red Unavailable badges and a danger notice", (failed) => {
+  setupReadiness(idleWorkspace.map((observation) => observation.component === failed ? notReady(failed) : observation));
+  render(<DevicesScreen />);
+  const status = screen.getByRole("status");
+  expect(status.textContent).toContain("Gestures requirements unavailable");
+  expect(status.textContent).not.toContain("hardware ready");
+  expect(status.querySelector(".notice.tone-danger")).not.toBeNull();
+  for (const name of ["Displayed robot video", "Search workspace"]) {
+    expect(pathSummary(name).querySelector(".status-badge.tone-danger")).not.toBeNull();
+  }
+  expect(screen.queryByText("Awaiting setup")).toBeNull();
+});
+
 test("ble-terminal-camera-v1 shows ESP32-CAM robot camera and workspace-only readiness guidance on Devices", () => {
   const profile = makeProfile("ble-terminal-camera-v1");
   const snapshot = makeSnapshot(profile, {
@@ -167,7 +265,8 @@ test("ble-terminal-camera-v1 shows ESP32-CAM robot camera and workspace-only rea
   render(<DevicesScreen />);
   expect(screen.getByText(/Live ESP32-CAM HTTP video \(unqualified\)/)).toBeTruthy();
   expect(screen.getByText("ESP32-CAM robot camera")).toBeTruthy();
-  expect(screen.getByText(/Hardware paths are Ready/)).toBeTruthy();
+  expect(screen.getByText("Gestures hardware ready")).toBeTruthy();
+  expect(screen.getAllByText("Awaiting setup")).toHaveLength(2);
   expect(screen.getByText(/workspace-scoped checks that turn Ready after opening Search Setup/)).toBeTruthy();
 });
 

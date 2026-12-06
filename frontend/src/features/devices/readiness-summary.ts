@@ -1,5 +1,5 @@
 import type { RuntimeView } from "@/features/runtime";
-import type { ControlMode, Readiness } from "@/generated/api-v1";
+import type { Component, ComponentName, ControlMode, Readiness } from "@/generated/api-v1";
 
 export const modeLabels = { Gestures: "Gestures", Controller: "Controller (PS4)" } satisfies Record<ControlMode, string>;
 
@@ -16,6 +16,33 @@ export function describeDeviceReadiness(readiness: Readiness | undefined, mode: 
   return { status, shared, selected, inactive, unavailable };
 }
 
+export type DeviceReadinessSummary = ReturnType<typeof describeDeviceReadiness> & {
+  /** Workspace-scoped checks that are only waiting for Search Setup to acquire control. */
+  awaitingSetup?: readonly ComponentName[];
+};
+
+/** Checks the backend reports Ready only inside a Search Setup or Live Search that owns control. */
+export const workspaceScopedComponents: ReadonlySet<ComponentName> = new Set(["DisplayedRobotVideo", "Workspace"]);
+
+function awaitsControl({ component, status, cause_codes }: Component) {
+  return workspaceScopedComponents.has(component) && status === "Unavailable"
+    && cause_codes.length > 0 && cause_codes.every((code) => code === "NOT_READY");
+}
+
+/**
+ * Presentation only: with no active search, an unowned workspace check is expected to be Unavailable.
+ * It is reported as awaiting setup only while every other required path is Ready. Backend gates are unchanged.
+ */
+export function awaitingWorkspaceSetup(
+  summary: ReturnType<typeof describeDeviceReadiness>, activeSearch: boolean,
+): ComponentName[] {
+  if (activeSearch || !summary.selected || summary.shared.length !== 8) return [];
+  const required = [...summary.shared, summary.selected];
+  const awaiting = required.filter(awaitsControl);
+  return awaiting.length > 0 && required.every((observation) => awaiting.includes(observation) || observation.status === "Ready")
+    ? awaiting.map(({ component }) => component) : [];
+}
+
 /** Summarize component observations for one mode. Start and Resume have separate eligibility gates. */
 export function summarizeDeviceReadiness(readiness: Readiness | undefined, mode: ControlMode) {
   const { status, unavailable } = describeDeviceReadiness(readiness, mode);
@@ -29,6 +56,9 @@ export function deviceReadinessView(view: RuntimeView, inspectedMode: ControlMod
   const activeModeUnavailable = !snapshot && !!view.health?.active_session_state;
   const mode = active?.control_mode ?? inspectedMode;
   const readiness = snapshot?.readiness ?? view.health?.readiness;
-  const summary = describeDeviceReadiness(activeModeUnavailable ? undefined : readiness, mode);
+  const described = describeDeviceReadiness(activeModeUnavailable ? undefined : readiness, mode);
+  const summary: DeviceReadinessSummary = {
+    ...described, awaitingSetup: awaitingWorkspaceSetup(described, !!active || activeModeUnavailable),
+  };
   return { snapshot, active, activeModeUnavailable, mode, readiness, summary };
 }

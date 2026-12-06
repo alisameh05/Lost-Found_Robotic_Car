@@ -112,12 +112,8 @@ test("uses current reported grace and revalidates an expired grace owner on wake
   expect(within(searches).queryByRole("link", { name: /Object grace/ })).toBeNull();
 });
 
-test.each([
-  ["ble-terminal-v1", "Proximity sensor", "Simulated proximity", "Recorded robot video"],
-  ["ble-terminal-camera-v1", "Proximity sensor", "Simulated proximity", "ESP32-CAM robot camera"],
-  ["fixture-review-v1", "Simulated proximity", "Proximity sensor", "Simulated robot video"],
-] as const)("displays %s proximity and camera labels on Dashboard", async (profileId, expectedLabel, unexpectedLabel, expectedCameraLabel) => {
-  const profile: FrontendProfile = {
+function makeProfile(profileId: string): FrontendProfile {
+  return {
     profile_id: profileId,
     protocol_version: 1,
     evidence_kind: "Fixture",
@@ -133,13 +129,20 @@ test.each([
     display_deadline_ms: 600,
     capture_age_limit_ms: 750,
   };
-  const ready = (component: Component["component"]): Component => ({ component, status: "Ready", cause_codes: [] });
-  const components: Snapshot["readiness"]["components"] = [
-    ready("Backend"), ready("Storage"), ready("Command"), ready("RobotVideo"), ready("DisplayedRobotVideo"),
-    ready("Webcam"), ready("Controller"), ready("AI"), ready("Workspace"), ready("QualificationProfile"),
-  ];
+}
+
+const ready = (component: Component["component"]): Component => ({ component, status: "Ready", cause_codes: [] });
+const notReady = (component: Component["component"]): Component => ({ component, status: "Unavailable", cause_codes: ["NOT_READY"] });
+const allReady: Component[] = [
+  ready("Backend"), ready("Storage"), ready("Command"), ready("RobotVideo"), ready("DisplayedRobotVideo"),
+  ready("Webcam"), ready("Controller"), ready("AI"), ready("Workspace"), ready("QualificationProfile"),
+];
+const idleWorkspace = allReady.map(({ component }) =>
+  component === "DisplayedRobotVideo" || component === "Workspace" ? notReady(component) : ready(component));
+
+function renderReadinessDashboard(profile: FrontendProfile, components: Component[], activeSession: Session | null = null) {
   const readiness: Snapshot["readiness"] = {
-    components,
+    components: components as Snapshot["readiness"]["components"],
     can_resume: false,
     can_start: { Gestures: false, Controller: false },
   };
@@ -148,8 +151,8 @@ test.each([
     process_status: "Healthy" as const,
     initialization: "Ready" as const,
     storage_integrity: "Healthy" as const,
-    active_session_state: null,
-    operational_state: "Idle" as const,
+    active_session_state: activeSession?.state ?? null,
+    operational_state: activeSession ? "Searching" as const : "Idle" as const,
     readiness,
   };
   const snapshot: Snapshot = {
@@ -158,9 +161,12 @@ test.each([
     event_seq: 1,
     qualification_profile_id: profile.profile_id,
     qualification_profile: profile,
-    active_session: null,
-    active_object: null,
-    runtime: { effective_session_state: null, motion_permission: "Disarmed", control_generation: 1, persistence_pending: false },
+    active_session: activeSession,
+    active_object: activeSession ? object(activeSession.object_id) : null,
+    runtime: {
+      effective_session_state: activeSession?.state ?? null, motion_permission: "Disarmed", control_generation: 1,
+      persistence_pending: false,
+    },
     readiness,
     failures: [],
     pending_candidate: null,
@@ -194,8 +200,55 @@ test.each([
     dispose: () => {},
   };
   render(<RuntimeProvider recordsMode openTransport={async () => ({ transport: adapter })}><DashboardScreen /></RuntimeProvider>);
+}
+
+test.each([
+  ["ble-terminal-v1", "Proximity sensor", "Simulated proximity", "Recorded robot video"],
+  ["ble-terminal-camera-v1", "Proximity sensor", "Simulated proximity", "ESP32-CAM robot camera"],
+  ["fixture-review-v1", "Simulated proximity", "Proximity sensor", "Simulated robot video"],
+] as const)("displays %s proximity and camera labels on Dashboard", async (profileId, expectedLabel, unexpectedLabel, expectedCameraLabel) => {
+  renderReadinessDashboard(makeProfile(profileId), allReady);
   const observations = await screen.findByRole("list", { name: "Device observations" });
   expect(within(observations).getByText(expectedLabel)).toBeTruthy();
   expect(within(observations).getByText(expectedCameraLabel)).toBeTruthy();
   expect(within(observations).queryByText(unexpectedLabel)).toBeNull();
+});
+
+test("idle Dashboard with Ready hardware shows no red workspace rows and a non-danger notice", async () => {
+  renderReadinessDashboard(makeProfile("ble-terminal-camera-v1"), idleWorkspace);
+  const readiness = screen.getByRole("region", { name: "Device readiness" });
+  await within(readiness).findByText("Gestures hardware ready");
+  const observations = within(readiness).getByRole("list", { name: "Device observations" });
+  expect(within(observations).queryByText("Displayed robot video")).toBeNull();
+  expect(within(observations).queryByText("Search workspace")).toBeNull();
+  expect(within(observations).queryByText("Unavailable")).toBeNull();
+  expect(within(readiness).queryByText(/requirements unavailable/)).toBeNull();
+  expect(readiness.querySelector(".notice.tone-danger")).toBeNull();
+  expect(readiness.querySelector(".notice.tone-info")?.textContent).toContain("Open Search Setup");
+});
+
+test("Dashboard keeps red workspace rows for an active search and for idle hardware failures", async () => {
+  const active: Session = {
+    id: "active-search", object_id: "wallet", state: "Searching", end_reason: null, control_mode: "Gestures",
+    started_at_ms: serverTime - 1000, ended_at_ms: null, revision: 1, pause_causes: [],
+  };
+  renderReadinessDashboard(makeProfile("ble-terminal-camera-v1"), idleWorkspace, active);
+  let readiness = screen.getByRole("region", { name: "Device readiness" });
+  await within(readiness).findByText("Gestures requirements unavailable");
+  let observations = within(readiness).getByRole("list", { name: "Device observations" });
+  for (const name of ["Displayed robot video", "Search workspace"]) {
+    const row = within(observations).getByRole("link", { name }).closest("li");
+    expect(row?.textContent).toContain("Unavailable");
+  }
+  expect(readiness.querySelector(".notice.tone-danger")).not.toBeNull();
+  cleanup();
+
+  const failing = idleWorkspace.map((observation) => observation.component === "Command" ? notReady("Command") : observation);
+  renderReadinessDashboard(makeProfile("ble-terminal-camera-v1"), failing);
+  readiness = screen.getByRole("region", { name: "Device readiness" });
+  await within(readiness).findByText("Gestures requirements unavailable");
+  observations = within(readiness).getByRole("list", { name: "Device observations" });
+  expect(within(observations).getByRole("link", { name: "Search workspace" })).toBeTruthy();
+  expect(within(observations).getByRole("link", { name: "HC-05 BLE serial terminal" })).toBeTruthy();
+  expect(readiness.querySelector(".notice.tone-danger")).not.toBeNull();
 });

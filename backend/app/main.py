@@ -187,6 +187,7 @@ def create_app(
                     ),
                     clock=runtime.storage.monotonic,
                     renew_interval=profile.bound("command_renewal_interval_ms") / 1000,
+                    advisory_max_mm=profile.bound("proximity_max_distance_mm"),
                 )
                 active_simulation = replace(active_simulation, command_sink=command)
             realtime = runtime.enable_realtime(

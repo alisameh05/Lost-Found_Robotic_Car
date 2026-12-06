@@ -32,9 +32,11 @@ BT_PATH = re.compile(
 USB_REPORT_SIZE = 64
 BT_REPORT_SIZE = 78
 # Windows BTHHID ReadFile pads 0x11-0x14 BT reports up to HIDP_CAPS.InputReportByteLength (547 bytes).
-BT_MAX_REPORT_SIZE = 547
+BT_HID_REPORT_SIZE = 547
+BT_REPORT_SIZES = (BT_REPORT_SIZE, BT_HID_REPORT_SIZE)
 BT_STATE_REPORT_IDS = (0x11, 0x12, 0x13, 0x14)
-MAX_REPORT_SIZE = max(USB_REPORT_SIZE, BT_MAX_REPORT_SIZE)
+# The reader buffer must hold a full padded Windows Bluetooth report so reads are never truncated.
+MAX_REPORT_SIZE = max(USB_REPORT_SIZE, BT_HID_REPORT_SIZE)
 MAX_REPORTS = 256
 INITIAL_FLUSH_LIMIT = 512
 HAT: tuple[Intent, ...] = ("forward", "invalid", "right", "invalid", "backward", "invalid", "left", "invalid", "neutral")
@@ -82,8 +84,9 @@ def decode_ps4_report(report: bytes, transport: TransportKind = "usb") -> tuple[
     if transport != "bluetooth":
         return None
     # SDL's pinned PS4 BT extended report (0x11-0x14) has 3 header bytes followed by PS4StatePacket_t.
+    # Native stacks deliver 78 bytes; Windows BTHHID pads the same report with zeros to 547 bytes.
     if (
-        not BT_REPORT_SIZE <= len(report) <= BT_MAX_REPORT_SIZE
+        len(report) not in BT_REPORT_SIZES
         or report[0] not in BT_STATE_REPORT_IDS
         or not (report[1] & 0x80)
     ):
@@ -625,13 +628,17 @@ def _controller_session(
                         temp_joystick.quit()
                 transport = path_transport(path)
                 state = states.get(instance)
+                last_raw = state.reports[-1] if state and state.reports else None
                 last_report = (
-                    decode_ps4_report(state.reports[-1], transport)
-                    if state and state.reports and transport is not None else None
+                    decode_ps4_report(last_raw, transport)
+                    if last_raw is not None and transport is not None else None
                 )
                 reason = last_reasons.get(instance)
                 if reason is None and (vendor != SONY or product not in DUALSHOCK_4):
                     reason = "unsupported_vid_pid"
+                if reason is None and last_raw is not None and last_report is None:
+                    # Reports arrived but none decode: surface it instead of looking healthy.
+                    reason = "report_decode_failed"
                 entries.append({
                     "index": index,
                     "instance": instance,
@@ -646,6 +653,8 @@ def _controller_session(
                     "serial": serial,
                     "path": path,
                     "last_report": last_report,
+                    "last_report_length": len(last_raw) if last_raw is not None else None,
+                    "last_report_id": f"0x{last_raw[0]:02x}" if last_raw else None,
                     "rejection_reason": reason,
                 })
             return entries
@@ -686,6 +695,12 @@ def _print_diagnostics() -> None:
         return
     for entry in entries:
         print(entry)
+    if any(entry["rejection_reason"] == "report_decode_failed" for entry in entries):
+        print(
+            "report_decode_failed: HID reports arrived but none decoded as a DualShock 4 state report. "
+            f"Expected USB {USB_REPORT_SIZE} bytes with ID 0x01, or Bluetooth {BT_REPORT_SIZE}/{BT_HID_REPORT_SIZE} "
+            "bytes with ID 0x11-0x14 and the 0x80 HID flag; see last_report_length and last_report_id."
+        )
     if any(entry["rejection_reason"] is not None for entry in entries):
         print(
             "Troubleshooting: use a data-capable USB cable or Windows Bluetooth pairing for Sony DualShock 4 "

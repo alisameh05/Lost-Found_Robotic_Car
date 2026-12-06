@@ -95,9 +95,11 @@ export function localMatchingBlocker(observation: Component) {
   return "Offline YOLOE is unavailable. Check the backend diagnostics.";
 }
 
-export function PathRow({ observation, profile }: {
+export function PathRow({ observation, profile, awaitingSetup = false }: {
   observation: Component;
   profile?: FrontendProfile;
+  /** An idle workspace-scoped check waiting for Search Setup rather than a failure. */
+  awaitingSetup?: boolean;
 }) {
   const { component, status, cause_codes } = observation;
   const { label, icon: Icon, check } = observedDevicePath(component, profile);
@@ -108,10 +110,13 @@ export function PathRow({ observation, profile }: {
       <details>
         <summary>
           <span className={styles.pathName}><Icon size={18} aria-hidden="true" />{label}</span>
-          <StatusBadge tone={tones[status]}>{status}</StatusBadge>
+          {awaitingSetup
+            ? <StatusBadge tone="info">Awaiting setup</StatusBadge>
+            : <StatusBadge tone={tones[status]}>{status}</StatusBadge>}
         </summary>
         <div className={styles.troubleshooting}>
-          {localMatching && component === "AI" && status !== "Ready"
+          {awaitingSetup ? <p>Not required until Search Setup. No search is active.</p>
+            : localMatching && component === "AI" && status !== "Ready"
             ? <p>{localMatchingBlocker(observation)}</p>
             : [...explanations].map((explanation) => <p key={explanation}>{explanation}</p>)}
           <p>{check}</p>
