@@ -98,8 +98,9 @@ class Webcam:
         with self._changed:
             self._stop.set()
             self._changed.notify_all()
+        timeout = max(1.0, self._deadline + 0.5)
         for thread in self._threads:
-            thread.join(timeout=0.2)
+            thread.join(timeout=timeout)
 
     def recognition_ready(self) -> bool:
         with self._changed:
@@ -138,9 +139,8 @@ class Webcam:
             at = result.frame.at
             sample = None
             if scope and result.frame.scope == scope:
-                if frame.sequence > result.frame.sequence + 1:
-                    # Capture advanced beyond the in-flight frame. Clear the
-                    # old hold immediately without extending recognition health.
+                if frame.sequence > result.frame.sequence and frame.at - at >= self._deadline * 0.65:
+                    # Capture kept advancing while recognition stalled well past normal overlap.
                     sample = InputSample(scope, frame.at, "invalid") if frame.scope == scope else None
                 elif interruption and interruption.scope == scope and interruption.at < at:
                     # Consume an intervening stop before any newer hold can renew.
@@ -187,7 +187,7 @@ class Webcam:
                             )
                             if slow_streak >= MAX_CONSECUTIVE_SLOW_FRAMES:
                                 self._clear_capture()
-                                epoch, sequence, slow_streak = uuid4().hex, 0, 0
+                                break
                             continue
                         slow_streak = 0
                         sequence += 1
@@ -216,6 +216,7 @@ class Webcam:
         last_error: str | None = None
         while not self._stop.is_set():
             stable = StableGesture()
+            recognized_sequence = 0
             try:
                 with self._recognizer() as recognize:
                     last_error = None
@@ -228,6 +229,7 @@ class Webcam:
                             break
                         if previous is None or (frame.epoch, frame.scope) != (previous.epoch, previous.scope):
                             stable = StableGesture()
+                            recognized_sequence = 0
                         previous = frame
                         pose = recognize(frame.bgr)
                         with self._changed:
@@ -236,17 +238,19 @@ class Webcam:
                                     or not 0 <= self._clock() - frame.at < self._deadline):
                                 continue
                             # A timely result from this epoch proves recognition is working.
-                            # A superseded frame cannot drive gesture stabilization or motion.
                             self._last_recognized = frame.epoch, frame.at
-                            if latest is not frame:
-                                continue
                             if frame.scope == self._scope:
-                                intent, label = stable.accept(pose, frame.at, frame.sequence)
+                                recognized_sequence += 1
+                                intent, label = stable.accept(pose, frame.at, recognized_sequence)
                             else:
+                                stable = StableGesture()
+                                recognized_sequence = 0
                                 intent, label = "invalid", "Waiting for a fresh hand sample"
+                            if latest is not frame and self._result is None and intent == "invalid":
+                                continue
                             self._result = Recognition(frame, intent, label)
                             if frame.scope and intent in ("invalid", "neutral"):
-                                self._interruption = InputSample(frame.scope, frame.at, "invalid")
+                                self._interruption = InputSample(frame.scope, frame.at, intent)
                             self._changed.notify_all()
             except Exception as error:
                 detail = str(error)
@@ -270,7 +274,6 @@ class Webcam:
                     continue
                 frame, label = latest, "Gesture recognition unavailable"
                 if (result is not None and result.frame.epoch == latest.epoch
-                        and latest.sequence <= result.frame.sequence + 1
                         and self._clock() - result.frame.at < self._deadline):
                     frame, label = result.frame, result.label
                 if previous and frame.epoch == previous.epoch and frame.sequence <= previous.sequence:
