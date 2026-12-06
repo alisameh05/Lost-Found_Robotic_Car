@@ -31,8 +31,10 @@ BT_PATH = re.compile(
 )
 USB_REPORT_SIZE = 64
 BT_REPORT_SIZE = 78
+# Windows BTHHID ReadFile pads 0x11-0x14 BT reports up to HIDP_CAPS.InputReportByteLength (547 bytes).
+BT_MAX_REPORT_SIZE = 547
 BT_STATE_REPORT_IDS = (0x11, 0x12, 0x13, 0x14)
-MAX_REPORT_SIZE = max(USB_REPORT_SIZE, BT_REPORT_SIZE)
+MAX_REPORT_SIZE = max(USB_REPORT_SIZE, BT_MAX_REPORT_SIZE)
 MAX_REPORTS = 256
 INITIAL_FLUSH_LIMIT = 512
 HAT: tuple[Intent, ...] = ("forward", "invalid", "right", "invalid", "backward", "invalid", "left", "invalid", "neutral")
@@ -80,7 +82,11 @@ def decode_ps4_report(report: bytes, transport: TransportKind = "usb") -> tuple[
     if transport != "bluetooth":
         return None
     # SDL's pinned PS4 BT extended report (0x11-0x14) has 3 header bytes followed by PS4StatePacket_t.
-    if len(report) != BT_REPORT_SIZE or report[0] not in BT_STATE_REPORT_IDS or not (report[1] & 0x80):
+    if (
+        not BT_REPORT_SIZE <= len(report) <= BT_MAX_REPORT_SIZE
+        or report[0] not in BT_STATE_REPORT_IDS
+        or not (report[1] & 0x80)
+    ):
         return None
     return _decode_ps4_state_packet(report, 3)
 
