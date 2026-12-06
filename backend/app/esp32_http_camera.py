@@ -390,6 +390,12 @@ class Esp32HttpCameraLink:
 
         if before_write is not None:
             before_write()
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
         writer.write(request)
         await writer.drain()
         return reader, writer

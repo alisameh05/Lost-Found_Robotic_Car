@@ -16,6 +16,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <inttypes.h>
+#include <lwip/sockets.h>
 
 // Replace with your local Wi-Fi credentials before flashing in Arduino IDE.
 // Do not commit real credentials.
@@ -168,7 +169,16 @@ esp_err_t indexHandler(httpd_req_t *req) {
   return httpd_resp_send(req, html, static_cast<ssize_t>(written));
 }
 
+void enableTcpNoDelay(httpd_req_t *req) {
+  const int sock = httpd_req_to_sockfd(req);
+  if (sock >= 0) {
+    const int one = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  }
+}
+
 esp_err_t clockHandler(httpd_req_t *req) {
+  enableTcpNoDelay(req);
   const uint64_t rxUs = static_cast<uint64_t>(esp_timer_get_time());
   char reqToken[65] = {0};
   bool hasReqToken = false;
@@ -208,6 +218,7 @@ esp_err_t clockHandler(httpd_req_t *req) {
 
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Connection", "close");
   httpd_resp_set_hdr(req, "X-LAF-Boot-Id", bootId);
   httpd_resp_set_hdr(req, "X-LAF-Clock-Rx-Us", rxHdr);
   httpd_resp_set_hdr(req, "X-LAF-Clock-Tx-Us", txHdr);
@@ -218,6 +229,7 @@ esp_err_t clockHandler(httpd_req_t *req) {
 }
 
 esp_err_t captureHandler(httpd_req_t *req) {
+  enableTcpNoDelay(req);
   if (!cameraMutex || xSemaphoreTake(cameraMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera busy");
   }
@@ -248,6 +260,7 @@ esp_err_t captureHandler(httpd_req_t *req) {
 }
 
 esp_err_t streamHandler(httpd_req_t *req) {
+  enableTcpNoDelay(req);
   esp_err_t res = httpd_resp_set_type(req, STREAM_CONTENT_TYPE);
   if (res != ESP_OK) {
     return res;
@@ -257,7 +270,9 @@ esp_err_t streamHandler(httpd_req_t *req) {
 
   uint8_t *buf = nullptr;
   size_t bufCap = 0;
-  char partHeader[256];
+  char partBlock[320];
+  const size_t boundaryLen = strlen(STREAM_BOUNDARY);
+  memcpy(partBlock, STREAM_BOUNDARY, boundaryLen);
   while (true) {
     if (!cameraMutex || xSemaphoreTake(cameraMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
       res = ESP_FAIL;
@@ -273,21 +288,18 @@ esp_err_t streamHandler(httpd_req_t *req) {
       break;
     }
     const int headerLen = snprintf(
-        partHeader,
-        sizeof(partHeader),
+        partBlock + boundaryLen,
+        sizeof(partBlock) - boundaryLen,
         STREAM_PART_HEADER,
         static_cast<unsigned>(jpegSize),
         bootId,
         seq,
         capUs);
-    if (headerLen <= 0 || static_cast<size_t>(headerLen) >= sizeof(partHeader)) {
+    if (headerLen <= 0 || boundaryLen + static_cast<size_t>(headerLen) >= sizeof(partBlock)) {
       res = ESP_FAIL;
       break;
     }
-    res = httpd_resp_send_chunk(req, STREAM_BOUNDARY, strlen(STREAM_BOUNDARY));
-    if (res == ESP_OK) {
-      res = httpd_resp_send_chunk(req, partHeader, static_cast<size_t>(headerLen));
-    }
+    res = httpd_resp_send_chunk(req, partBlock, boundaryLen + static_cast<size_t>(headerLen));
     if (res == ESP_OK) {
       res = httpd_resp_send_chunk(req, reinterpret_cast<const char *>(buf), static_cast<ssize_t>(jpegSize));
     }
@@ -308,6 +320,7 @@ bool startCameraServers() {
   config.lru_purge_enable = true;
   config.recv_wait_timeout = 2;
   config.send_wait_timeout = 2;
+  config.task_priority = tskIDLE_PRIORITY + 6;
 
   httpd_handle_t cameraHttpd = nullptr;
   if (httpd_start(&cameraHttpd, &config) != ESP_OK) {
