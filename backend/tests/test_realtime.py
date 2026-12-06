@@ -2818,7 +2818,8 @@ def test_http_camera_clock_deadline_bounds_robot_video_and_motion(tmp_path: Path
         lambda: 1_800_000_000_000,
     )
     link._boot_id = boot_id
-    link._estimate = ClockEstimate(50_001_000, 100_000, 100_000, 49_900_000, 49_901_000)
+    received_us = 51_001_000 - profile.bound("camera_sync_interval_ms") * 1000
+    link._estimate = ClockEstimate(received_us, 100_000, 100_000, 49_900_000, 49_901_000)
     revocations: list[Revocation] = []
     rt = realtime.Realtime(
         Simulation(profile, Observations(cam_sim), sink, lambda _: True),
