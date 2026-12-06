@@ -27,7 +27,7 @@ def controlled_worker(pipe: LocalPipe, boot: str, worker: str, assets: Path | No
                 header = receive(pipe)
             except WorkerFault:
                 return
-            response = {**header, "box": None}
+            response: dict[str, object] = {**header, "box": None, "confidence": None}
             image = pipe.recv_bytes(int(header["size"])) if "size" in header else b""
             if header["kind"] == "prepare":
                 with Image.open(BytesIO(image)) as reference:
@@ -40,7 +40,13 @@ def controlled_worker(pipe: LocalPipe, boot: str, worker: str, assets: Path | No
                 (settings / "record-next").unlink()
                 publish(settings / "next-frame.json", json.dumps(header))
             if header["kind"] == "frame" and (settings / "candidate.json").exists():
-                response["box"] = json.loads((settings / "candidate.json").read_text(encoding="utf-8"))
+                candidate_data = json.loads((settings / "candidate.json").read_text(encoding="utf-8"))
+                if isinstance(candidate_data, dict):
+                    response["box"] = candidate_data.get("box")
+                    response["confidence"] = candidate_data.get("confidence", 0.85)
+                else:
+                    response["box"] = candidate_data
+                    response["confidence"] = 0.85
                 publish(settings / "matched.json", json.dumps(header))
             if header["kind"] == "frame" and (settings / "request").exists():
                 directive = (settings / "request").read_text(encoding="utf-8")
@@ -54,9 +60,11 @@ def controlled_worker(pipe: LocalPipe, boot: str, worker: str, assets: Path | No
                 elif directive == "bad-box":
                     width = int(header["width"])
                     response["box"] = [width + 1, 1, width + 2, 2]
+                    response["confidence"] = 0.85
                 else:
                     while not (settings / "release").exists():
                         sleep(0.01)
                     if directive == "candidate":
                         response["box"] = [2.25, 3.5, 6.25, 9.5]
+                        response["confidence"] = 0.85
             send(pipe, response)

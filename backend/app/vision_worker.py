@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock, Thread
 from time import sleep
 from types import TracebackType
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from uuid import uuid4
 
 from .http import HttpError, json_fields, reject_nonfinite
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 else:
     LocalPipe = Connection
 
-VERSION = 1
+VERSION = 2
 HEADER_LIMIT = 4096
 REFERENCE_LIMIT = 100_000_000  # Managed reference byte limit, including normalized PNGs.
 STARTUP_SECONDS = 90.0
@@ -183,7 +183,8 @@ def run_worker(
                 if counter != last_request + 1:
                     raise WorkerFault("Out-of-order worker command", "PROTOCOL_UNSUPPORTED")
                 last_request = counter
-                box = None
+                box: Box | None = None
+                confidence: float | None = None
                 if kind == "probe":
                     model.probe()
                 elif kind == "clear":
@@ -201,9 +202,11 @@ def run_worker(
                         if (last_frame and last_frame[0] == stream and
                                 (last_frame[1] != clock or last_frame[2] >= sequence or last_frame[3] >= source_us)):
                             raise WorkerFault("Replayed worker frame", "PROTOCOL_UNSUPPORTED")
-                        box = model.infer(header, source)
+                        matched = model.infer(header, source)
+                        if matched is not None:
+                            box, confidence = matched
                         last_frame = stream, clock, sequence, source_us
-                send(pipe, {**header, "box": box})
+                send(pipe, {**header, "box": box, "confidence": confidence})
         except (_WorkerDisconnected, EOFError, BrokenPipeError):
             return
         except Exception as exc:
@@ -297,7 +300,7 @@ class VisionProcess:
         raise WorkerFault("Invalid worker startup identity", "PROTOCOL_UNSUPPORTED")
 
     def exchange(self, kind: RequestKind, fields: dict[str, object] | None = None,
-                 image: bytes | None = None) -> Box | None:
+                 image: bytes | None = None) -> tuple[Box, float] | None:
         with self._pipe_lock:
             self._request += 1
             header = {"kind": kind, "boot": self.boot, "worker": self.instance, "request": self._request,
@@ -309,22 +312,38 @@ class VisionProcess:
             if image is not None:
                 self._pipe.send_bytes(image)
             reply = self._receive_reply()
-        if "box" not in reply:
+        if "box" not in reply or "confidence" not in reply:
             raise WorkerFault("Missing worker result", "PROTOCOL_UNSUPPORTED")
         raw = reply.pop("box")
+        raw_confidence = reply.pop("confidence")
         # Canonical byte comparison also rejects type coercions (True/1, 1.0/1).
-        if canonical_json(reply) != canonical_json(header) or (kind != "frame" and raw is not None):
+        if (canonical_json(reply) != canonical_json(header)
+                or (kind != "frame" and (raw is not None or raw_confidence is not None))):
             raise WorkerFault("Wrong worker result identity", "PROTOCOL_UNSUPPORTED")
         box = result_box(raw)
+        if (box is None) != (raw_confidence is None):
+            raise WorkerFault("Invalid worker confidence", "PROTOCOL_UNSUPPORTED")
+        confidence: float | None = None
+        if raw_confidence is not None:
+            if (type(raw_confidence) not in (int, float)
+                    or not isinstance(raw_confidence, (int, float))
+                    or not math.isfinite(raw_confidence) or not 0.0 <= raw_confidence <= 1.0):
+                raise WorkerFault("Invalid worker confidence", "PROTOCOL_UNSUPPORTED")
+            confidence = float(raw_confidence)
         if box is not None:
             left, top, right, bottom = box
             if not (0 <= left < right <= cast(int, header["width"])
                     and 0 <= top < bottom <= cast(int, header["height"])):
                 raise WorkerFault("Worker box exceeds the original frame", "PROTOCOL_UNSUPPORTED")
-        return box
+            assert confidence is not None
+            return box, confidence
+        return None
 
 
-async def bounded_call(operation: Callable[[], Box | None], timeout: float) -> Box | None:
+_T = TypeVar("_T")
+
+
+async def bounded_call(operation: Callable[[], _T], timeout: float) -> _T:
     # Cancelling the await frees the coordinator immediately. Closing the isolated process
     # closes its end of the pipe, which releases the executor call without waiting for CUDA.
     async with asyncio.timeout(timeout):

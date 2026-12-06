@@ -45,6 +45,10 @@
 
 .camera { overflow: hidden; padding: 0; min-width: 0; }
 .camera header, .camera p { padding: var(--space-3); }
+.camera .telemetry { display: grid; gap: var(--space-2); padding: var(--space-3); }
+.camera .telemetry p { padding: 0; }
+.rates { display: flex; flex-wrap: wrap; gap: var(--space-3); font-variant-numeric: tabular-nums; }
+.advisoryOverlay { color: var(--teal); font-weight: 500; }
 .camera header { justify-content: space-between; }
 .camera h2 { display: flex; align-items: center; gap: var(--space-2); font-size: 1rem; }
 .camera h2 svg { inline-size: 1.25em; flex: none; color: var(--teal); }

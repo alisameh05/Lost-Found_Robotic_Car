@@ -41,6 +41,75 @@ function jpegMatches(bytes: Uint8Array, { width, height }: FrameMetadata) {
   return false;
 }
 
+function hasNoDuplicateKeys(json: string): boolean {
+  const stack: Array<{ kind: "object"; keys: Set<string>; expectKey: boolean } | { kind: "array" }> = [];
+  let index = 0;
+  while (index < json.length) {
+    const ch = json[index];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      index++;
+      continue;
+    }
+    const top = stack[stack.length - 1];
+    if (ch === "{") {
+      if (top?.kind === "object") top.expectKey = false;
+      stack.push({ kind: "object", keys: new Set(), expectKey: true });
+      index++;
+    } else if (ch === "}") {
+      if (top?.kind !== "object") return false;
+      stack.pop();
+      index++;
+    } else if (ch === "[") {
+      if (top?.kind === "object") top.expectKey = false;
+      stack.push({ kind: "array" });
+      index++;
+    } else if (ch === "]") {
+      if (top?.kind !== "array") return false;
+      stack.pop();
+      index++;
+    } else if (ch === ",") {
+      if (top?.kind === "object") top.expectKey = true;
+      index++;
+    } else if (ch === "\"") {
+      const start = index++;
+      while (index < json.length && json[index] !== "\"") {
+        if (json[index] === "\\") index++;
+        index++;
+      }
+      if (index >= json.length) return false;
+      index++;
+      if (top?.kind === "object" && top.expectKey) {
+        const key = JSON.parse(json.slice(start, index)) as string;
+        if (top.keys.has(key)) return false;
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+    } else {
+      if (top?.kind === "object") top.expectKey = false;
+      index++;
+    }
+  }
+  return stack.length === 0;
+}
+
+function validAiObservation(metadata: FrameMetadata): boolean {
+  const obs = metadata.ai_observation;
+  if (obs === undefined || obs === null) return true;
+  const hasBox = obs.box !== null;
+  const hasConfidence = obs.confidence !== null;
+  if (hasBox !== hasConfidence) return false;
+  if (obs.state === "searching") return !hasBox;
+  if (obs.box === null || obs.confidence === null) return false;
+  if (!Number.isFinite(obs.confidence) || obs.confidence < 0 || obs.confidence > 1) return false;
+  const { x, y, width, height } = obs.box;
+  return (
+    Number.isSafeInteger(x) && Number.isSafeInteger(y) &&
+    Number.isSafeInteger(width) && Number.isSafeInteger(height) &&
+    x >= 0 && y >= 0 && width >= 1 && height >= 1 &&
+    x + width <= metadata.width && y + height <= metadata.height
+  );
+}
+
 export function parseFrameEnvelope(message: Uint8Array, profile: FrontendProfile, source: Source): Frame | null {
   if (message.byteLength < 5 || message.byteLength > profile.max_frame_bytes) return null;
   const headerLength = new DataView(message.buffer, message.byteOffset, message.byteLength).getUint32(0);
@@ -48,8 +117,7 @@ export function parseFrameEnvelope(message: Uint8Array, profile: FrontendProfile
   let value: unknown;
   try {
     const header = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(message.subarray(4, 4 + headerLength));
-    const keys = [...header.matchAll(/("(?:[^"\\]|\\.)*")\s*:/g)].map(([, key]) => JSON.parse(key) as string);
-    if (new Set(keys).size !== keys.length) return null;
+    if (!hasNoDuplicateKeys(header)) return null;
     value = JSON.parse(header);
   } catch {
     return null;
@@ -57,7 +125,7 @@ export function parseFrameEnvelope(message: Uint8Array, profile: FrontendProfile
   if (!conforms("FrameMetadata", value)) return null;
   const metadata = value as FrameMetadata;
   if (metadata.source !== source || metadata.width > profile.max_frame_width || metadata.height > profile.max_frame_height ||
-      metadata.width > Math.floor(profile.max_frame_pixels / metadata.height)) return null;
+      metadata.width > Math.floor(profile.max_frame_pixels / metadata.height) || !validAiObservation(metadata)) return null;
   const jpeg = message.subarray(4 + headerLength);
   return jpegMatches(jpeg, metadata) ? { metadata, jpeg: new Uint8Array(jpeg) } : null;
 }
@@ -66,17 +134,18 @@ type DecodedFrame = { width: number; height: number; close(): void };
 type Queued = { frame: Frame; expires: number };
 
 export function openFrameDisplay<Image extends DecodedFrame>({
-  profile, source, serverTime, monotonic, decode, present, changed, epochChanged, timingLost,
+  profile, source, serverTime, monotonic, decode, present, changed, epochChanged, timingLost, expired,
 }: {
   profile: FrontendProfile;
   source: Source;
   serverTime: () => number | undefined;
   monotonic: () => number;
   decode(jpeg: Uint8Array<ArrayBuffer>): Promise<Image>;
-  present(image: Image): boolean;
+  present(image: Image, metadata: FrameMetadata): boolean;
   changed(live: boolean): void;
   epochChanged(): void;
   timingLost?(): void;
+  expired?(): void;
 }) {
   let lifetime = 0;
   let latest: FrameMetadata | undefined;
@@ -98,6 +167,7 @@ export function openFrameDisplay<Image extends DecodedFrame>({
     const remaining = displayed.expires - monotonic();
     if (remaining <= 0) {
       displayed = undefined;
+      expired?.();
       markLive(false);
     } else {
       timer = setTimeout(expire, Math.ceil(remaining));
@@ -115,7 +185,7 @@ export function openFrameDisplay<Image extends DecodedFrame>({
       image = await decode(job.frame.jpeg);
       const { width, height } = job.frame.metadata;
       if (generation !== lifetime || monotonic() >= job.expires ||
-          image.width !== width || image.height !== height || !present(image)) return;
+          image.width !== width || image.height !== height || !present(image, job.frame.metadata)) return;
       displayed = { metadata: job.frame.metadata, expires: job.expires };
       expire();
       if (displayed) markLive(true);

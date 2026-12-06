@@ -359,6 +359,7 @@ class CandidateObservation:
     capture_sequence: int
     box: tuple[float, float, float, float]
     association: str | None = None
+    confidence: float = 0.85
 
 
 Inference = Callable[[InferenceSample], bool | CandidateObservation]

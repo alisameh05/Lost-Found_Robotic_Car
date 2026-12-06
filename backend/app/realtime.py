@@ -127,24 +127,40 @@ class Frame:
     def age(self, now: float) -> int:
         return self.capture.age_ms + math.ceil((now - self.capture.observed_at) * 1000)
 
-    def header(self, source: Source, now: float, utc: int, profile: QualificationProfile) -> bytes | None:
+    def header(
+        self, source: Source, now: float, utc: int, profile: QualificationProfile,
+        ai_observation: dict[str, object] | None = None,
+    ) -> bytes | None:
         sample = self.capture
         age = self.age(now)
         if now < sample.observed_at or age >= profile.bound("capture_age_limit_ms"):
             return None
         received = sample.received_at_ms
-        metadata = canonical_json({
+        payload: dict[str, object] = {
             "protocol_version": 1, "source": source, "stream_epoch": sample.stream_epoch,
             "capture_seq": sample.sequence, "frame_id": self.id, "width": sample.width, "height": sample.height,
             "received_at_ms": utc if received is None else received,
             "capture_age_bound_ms": age if received is None else sample.age_ms, "source_capture_us": sample.source_us,
             "source_clock_epoch": sample.clock_epoch,
-        }).encode("utf-8")
+        }
+        if source == "robot":
+            payload["ai_observation"] = ai_observation
+        metadata = canonical_json(payload).encode("utf-8")
         if len(metadata) > profile.bound("max_header_bytes") or (
             4 + len(metadata) + len(sample.jpeg) > profile.bound("max_frame_bytes")
         ):
             return None
         return metadata
+
+
+@dataclass(frozen=True)
+class _AiObservation:
+    session_id: str
+    generation: int
+    stream_epoch: str
+    clock_epoch: str
+    frame: Frame
+    payload: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -262,6 +278,7 @@ class Realtime:
         self.local_vision: LocalVision | None = None
         self._vision_cause: str | None = "INITIALIZING"
         self._vision_worker: VisionProcess | None = None
+        self._ai_observation: _AiObservation | None = None
         # Supersession invalidates commit authority while the worker still owns the slot.
         self._candidate_work: str | None = None
         self._candidate_valid = False
@@ -323,6 +340,7 @@ class Realtime:
         if self._generation < SAFE_INTEGER:
             self._generation += 1
             self._generation_since = self.monotonic()
+            self._ai_observation = None
             self._exit_observation = None
             self._interrupt_tracking()
 
@@ -458,6 +476,8 @@ class Realtime:
             self._active_owner = str(session["object_id"])
             self._active_mode = str(session["control_mode"])
             self._active_state = str(session["state"])
+            if self._active_state != "Searching":
+                self._ai_observation = None
             self.active_revision = cast(int, session["revision"])
             return
         self.search_ended(str(session["id"]))
@@ -465,6 +485,7 @@ class Realtime:
     def search_ended(self, session: str) -> None:
         if self._active_session == session:
             self._candidate_valid = False
+            self._ai_observation = None
             self._clear_review_continuity()
             self._active_session = self._active_owner = None
             self._active_mode = self._active_state = None
@@ -1468,6 +1489,48 @@ class Realtime:
             "Webcam": self._webcam_ready(now),
         })
 
+    def _record_ai_observation(
+        self, scope: InputScope, frame: Frame, result: CandidateObservation | None,
+        state: Literal["searching", "candidate", "suppressed"],
+    ) -> None:
+        if (self._active_session != scope.session or self._active_state != "Searching"
+                or self._generation != scope.generation):
+            return
+        box_dict: dict[str, int] | None = None
+        confidence: float | None = None
+        if state != "searching":
+            if result is None:
+                return
+            rect = evidence_box(result.box, frame.capture.width, frame.capture.height)
+            if rect is None or not math.isfinite(result.confidence) or not 0.0 <= result.confidence <= 1.0:
+                state = "searching"
+            else:
+                box_dict = {"x": rect[0], "y": rect[1], "width": rect[2], "height": rect[3]}
+                confidence = float(result.confidence)
+        self._ai_observation = _AiObservation(
+            scope.session, scope.generation, frame.capture.stream_epoch, frame.capture.clock_epoch, frame,
+            {
+                "frame_id": frame.id,
+                "capture_sequence": frame.capture.sequence,
+                "box": box_dict,
+                "confidence": confidence,
+                "state": state,
+            },
+        )
+
+    def _current_ai_observation(
+        self, frame: Frame, now: float, profile: QualificationProfile,
+    ) -> dict[str, object] | None:
+        obs = self._ai_observation
+        if (obs is None or self._active_session is None or self._active_state != "Searching"
+                or obs.session_id != self._active_session or obs.generation != self._generation
+                or obs.stream_epoch != frame.capture.stream_epoch or obs.clock_epoch != frame.capture.clock_epoch
+                or self.component_cause("AI") is not None
+                or now < obs.frame.capture.observed_at
+                or obs.frame.age(now) >= profile.bound("capture_age_limit_ms")):
+            return None
+        return obs.payload
+
     async def maintain_inference(self) -> None:
         simulation = self.simulation
         assert simulation and simulation.inference
@@ -1485,8 +1548,18 @@ class Realtime:
                 now = self.monotonic()
                 if scope == self._motion_scope() and started + limit > now:
                     self._inference_until = started + limit if available else 0
-                    if scope and isinstance(available, CandidateObservation):
-                        self._accept_candidate(scope, frame, available, now)
+                    if scope:
+                        if isinstance(available, CandidateObservation):
+                            if self._reject_latched:
+                                self._record_ai_observation(scope, frame, available, "suppressed")
+                            elif self._accept_candidate(scope, frame, available, now):
+                                self._record_ai_observation(scope, frame, available, "candidate")
+                            else:
+                                self._record_ai_observation(scope, frame, None, "searching")
+                        elif available:
+                            self._record_ai_observation(scope, frame, None, "searching")
+                        else:
+                            self._ai_observation = None
             await asyncio.sleep(CAPTURE_INTERVAL)
 
     def configure_local_vision(self, assets: Path | None, settings: Path,
@@ -1497,6 +1570,8 @@ class Realtime:
         previous, self._vision_cause = self._vision_cause, cause
         if cause is None:
             self._inference_until = self.monotonic() + PROGRESS_SECONDS
+        else:
+            self._ai_observation = None
         if previous == cause:
             return
         self._readiness["AI"] = cause is None
@@ -1653,8 +1728,8 @@ class Realtime:
                         "sequence": capture.sequence, "source_us": capture.source_us,
                         "width": capture.width, "height": capture.height, "size": len(capture.jpeg),
                     }
-                    box = await bounded_call(lambda: worker.exchange("frame", fields, capture.jpeg),
-                                             self._inference_until - self.monotonic())
+                    matched = await bounded_call(lambda: worker.exchange("frame", fields, capture.jpeg),
+                                                 self._inference_until - self.monotonic())
                     latest, now = self._matching_frame(scope, profile), self.monotonic()
                     if now >= self._inference_until or not worker.process.is_alive():
                         raise WorkerFault("Local YOLOE missed its frame deadline")
@@ -1662,14 +1737,22 @@ class Realtime:
                             and (latest.capture.stream_epoch, latest.capture.clock_epoch)
                             == (capture.stream_epoch, capture.clock_epoch)):
                         self._set_vision_status(None)
-                        if box:
-                            x, y, right, bottom = box
+                        if matched:
+                            (x, y, right, bottom), confidence = matched
                             result = CandidateObservation(scope, frame.id, capture.stream_epoch, capture.clock_epoch,
-                                                          capture.sequence, (x, y, right - x, bottom - y))
-                            self._accept_candidate(scope, frame, result, now)
+                                                          capture.sequence, (x, y, right - x, bottom - y),
+                                                          confidence=confidence)
+                            if self._reject_latched:
+                                self._record_ai_observation(scope, frame, result, "suppressed")
+                            elif self._accept_candidate(scope, frame, result, now):
+                                self._record_ai_observation(scope, frame, result, "candidate")
+                            elif scope == self._motion_scope():
+                                self._record_ai_observation(scope, frame, None, "searching")
+                        elif scope == self._motion_scope():
+                            self._record_ai_observation(scope, frame, None, "searching")
             await asyncio.sleep(0.015)
 
-    def _accept_candidate(self, scope: InputScope, frame: Frame, result: CandidateObservation, now: float) -> None:
+    def _accept_candidate(self, scope: InputScope, frame: Frame, result: CandidateObservation, now: float) -> bool:
         profile, latest = self.profile, self._frames.get("robot")
         revision, owner = self.active_revision, self._active_owner
         publish = self.on_candidate
@@ -1684,28 +1767,29 @@ class Realtime:
                 or latest.capture.stream_epoch != frame.capture.stream_epoch
                 or latest.capture.clock_epoch != frame.capture.clock_epoch
                 or frame.age(now) >= profile.bound("capture_age_limit_ms")):
-            return
+            return False
         session = self._projection["active_session"] if self._projection else None
         acquired = frame.capture.observed_at - frame.capture.age_ms / 1000
         if not isinstance(session, dict) or acquired < max(self._active_since, lease.generation_started or 0.0):
-            return
+            return False
         box = evidence_box(result.box, frame.capture.width, frame.capture.height)
         if box is None:
-            return
+            return False
         presence = frame.capture.fixture_presence(scope)
         if result.association is not None and (
             presence is None or not presence.present or result.association != presence.association
         ):
-            return
+            return False
         self.suspend_search(scope.session)
         if self._lease is not lease:
-            return
+            return False
         work = CandidateCapture(uuid4().hex, scope.session, owner, revision, self._generation, frame.id,
                                 max(frame.captured_at_ms, session["started_at_ms"]), frame.capture, box,
                                 result.association)
         self._candidate_work = work.id
         self._candidate_valid = True
         publish(work)
+        return True
 
     def candidate_current(self, work: CandidateCapture) -> bool:
         self._expire_lease(self.monotonic())
@@ -1978,7 +2062,9 @@ class Realtime:
                 source: Source = "robot" if connection.channel == "robot-video" else "webcam"
                 if source == "robot" and self.component_cause("RobotVideo") is not None:
                     continue
-                metadata = frame.header(source, self.monotonic(), self.utc(), profile)
+                now = self.monotonic()
+                ai_observation = self._current_ai_observation(frame, now, profile) if source == "robot" else None
+                metadata = frame.header(source, now, self.utc(), profile, ai_observation)
                 if metadata is not None:
                     if source == "robot":
                         self._track_frame(connection, frame, profile)
