@@ -6,8 +6,9 @@ from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from threading import Event, Thread
-from time import monotonic, sleep
+from secrets import token_hex
+from threading import Event, Lock, Thread
+from time import monotonic, perf_counter, sleep
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -799,10 +800,14 @@ def test_ble_terminal_proximity_failure_never_blocks_motor_commands() -> None:
 
 
 class LoopbackMjpegServer:
-    def __init__(self, jpeg: bytes) -> None:
+    def __init__(self, jpeg: bytes, boot_id: str | None = None) -> None:
         self.jpeg = jpeg
+        self.boot_id = boot_id or token_hex(16)
         self.online = False
         self.connections = 0
+        self._capture_seq = 0
+        self._last_capture_us = -1
+        self._lock = Lock()
         self._stop = Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.bind(("127.0.0.1", 0))
@@ -823,14 +828,71 @@ class LoopbackMjpegServer:
             self.connections += 1
             Thread(target=self._handle_client, args=(conn,), daemon=True).start()
 
+    def _read_request(self, conn: socket.socket) -> tuple[str, dict[str, str]] | None:
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            try:
+                chunk = conn.recv(2048)
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+            if len(buf) > 8192:
+                return None
+        head = bytes(buf[:buf.index(b"\r\n\r\n")]).decode("ascii", errors="replace")
+        lines = head.split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) < 2 or parts[0] != "GET":
+            return None
+        target = parts[1].split("?", 1)[0]
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if sep:
+                headers[name.strip().lower()] = value.strip()
+        return target, headers
+
     def _handle_client(self, conn: socket.socket) -> None:
         with conn:
             conn.settimeout(0.2)
             try:
-                conn.recv(2048)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
+                pass
+            parsed = self._read_request(conn)
+            if parsed is None:
                 return
+            rx_us = int(perf_counter() * 1_000_000)
+            target, headers = parsed
             if not self.online:
+                return
+            if target == "/clock":
+                tx_us = max(rx_us, int(perf_counter() * 1_000_000))
+                body = json.dumps({
+                    "boot_id": self.boot_id,
+                    "camera_rx_us": rx_us,
+                    "camera_tx_us": tx_us,
+                }).encode("utf-8")
+                head_lines = [
+                    "HTTP/1.1 200 OK",
+                    "Content-Type: application/json",
+                    "Cache-Control: no-store",
+                    f"X-LAF-Boot-Id: {self.boot_id}",
+                    f"X-LAF-Clock-Rx-Us: {rx_us}",
+                    f"X-LAF-Clock-Tx-Us: {tx_us}",
+                ]
+                if "x-laf-request" in headers:
+                    head_lines.append(f"X-LAF-Request: {headers['x-laf-request']}")
+                head_lines.append(f"Content-Length: {len(body)}")
+                head_lines.append("Connection: close")
+                response = ("\r\n".join(head_lines) + "\r\n\r\n").encode("ascii") + body
+                try:
+                    conn.sendall(response)
+                except OSError:
+                    return
+                return
+            if target != "/stream":
                 return
             boundary = "123456789000000000000987654321"
             head = (
@@ -840,9 +902,21 @@ class LoopbackMjpegServer:
             try:
                 conn.sendall(head)
                 while not self._stop.is_set() and self.online:
+                    with self._lock:
+                        self._capture_seq += 1
+                        seq = self._capture_seq
+                        capture_us = max(self._last_capture_us + 1, int(perf_counter() * 1_000_000))
+                        self._last_capture_us = capture_us
+                    part_headers = (
+                        "Content-Type: image/jpeg\r\n"
+                        f"Content-Length: {len(self.jpeg)}\r\n"
+                        f"X-LAF-Boot-Id: {self.boot_id}\r\n"
+                        f"X-LAF-Capture-Seq: {seq}\r\n"
+                        f"X-LAF-Capture-Us: {capture_us}\r\n\r\n"
+                    ).encode("ascii")
                     for payload in (
                         f"\r\n--{boundary}\r\n".encode("ascii"),
-                        f"Content-Type: image/jpeg\r\nContent-Length: {len(self.jpeg)}\r\n\r\n".encode("ascii"),
+                        part_headers,
                         self.jpeg,
                     ):
                         conn.sendall(f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n")
@@ -867,7 +941,7 @@ def test_ble_terminal_live_http_camera_lifecycle_and_device_mode_isolation(
 
     monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [])
     devices = [device(1)]
-    controller = Controller(SERIAL, 0.18, lambda: nullcontext(lambda: fresh_reports(devices)))
+    controller = Controller(SERIAL, 0.18, lambda: nullcontext(lambda: fresh_reports(devices)), clock=perf_counter)
     monkeypatch.setattr(realtime, "VisionProcess", partial(realtime.VisionProcess, target=controlled_worker))
     assets = tmp_path / "assets"
     assets.mkdir()
