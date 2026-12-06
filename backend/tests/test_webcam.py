@@ -872,3 +872,43 @@ def test_neutral_interruption_before_settling_reports_neutral_instead_of_invalid
     finally:
         captures.put(AcquiredImage(now, ()))
         adapter.close()
+
+
+def test_native_imports_are_serialized_across_capture_and_recognizer_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    import backend.app.webcam as webcam_mod
+
+    active = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+    both_entered = threading.Barrier(2, timeout=2.0)
+
+    def fake_import(name: str) -> object:
+        nonlocal active, max_concurrent
+        with guard:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        sleep(0.03)
+        with guard:
+            active -= 1
+        return object()
+
+    monkeypatch.setattr(webcam_mod, "import_module", fake_import)
+
+    errors: list[BaseException] = []
+
+    def worker(name: str) -> None:
+        try:
+            both_entered.wait()
+            webcam_mod._import_native(name)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=("cv2",)), threading.Thread(target=worker, args=("mediapipe",))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.0)
+    assert not errors
+    assert max_concurrent == 1

@@ -63,6 +63,7 @@ from .webcam import (
     open_hand_landmarker,
     open_windows_camera,
     resolve_default_windows_camera,
+    warmup_native_imports,
 )
 
 PAGE_ERRORS = {
@@ -225,6 +226,8 @@ def create_app(
                                 cached_webcam_path = None
                             raise
 
+                    if webcam is None:
+                        warmup_native_imports()
                     realtime.webcam = webcam or Webcam(
                         profile,
                         open_webcam,

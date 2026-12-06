@@ -8,7 +8,7 @@ from hashlib import sha256
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
@@ -29,6 +29,20 @@ TASK_SIZE = 7819105
 TASK_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
 VERSIONS = {"mediapipe": "0.10.32", "opencv-contrib-python": "4.11.0.86", "numpy": "1.26.4"}
 CAMERA_ENUM_VERSION = "1.4.0"
+_NATIVE_IMPORT_LOCK = Lock()
+
+
+def _import_native(name: str) -> Any:
+    with _NATIVE_IMPORT_LOCK:
+        return import_module(name)
+
+
+def warmup_native_imports() -> None:
+    """Complete OpenCV sys.path bootstrap before worker threads or spawned processes start."""
+    try:
+        _import_native("cv2")
+    except (ImportError, OSError):
+        pass
 
 
 @dataclass(frozen=True)
@@ -295,8 +309,8 @@ class Webcam:
 def directshow_devices() -> list[tuple[int, str, str]]:
     if version("cv2-enumerate-cameras") != CAMERA_ENUM_VERSION:
         raise OSError("The pinned camera enumerator is required.")
-    cv = import_module("cv2")
-    enumerate_cameras = import_module("cv2_enumerate_cameras").enumerate_cameras
+    cv = _import_native("cv2")
+    enumerate_cameras = _import_native("cv2_enumerate_cameras").enumerate_cameras
     return [(device.index, device.name, device.path) for device in enumerate_cameras(cv.CAP_DSHOW)]
 
 
@@ -315,7 +329,7 @@ def resolve_default_windows_camera(explicit_path: str | None) -> str | None:
 def open_windows_camera(device_path: str | None) -> Iterator[ReadFrame]:
     if not device_path or version("opencv-contrib-python") != VERSIONS["opencv-contrib-python"]:
         raise OSError("Select the verified DirectShow camera and install the pinned runtime.")
-    cv = import_module("cv2")
+    cv = _import_native("cv2")
     matching = [(index, path) for index, _, path in directshow_devices()
                 if path and path.casefold() == device_path.casefold()]
     if len(matching) != 1 or cv.__version__ != "4.11.0":
@@ -370,8 +384,8 @@ def open_hand_landmarker(assets: Path | None) -> Iterator[Recognize]:
         model = stream.read(TASK_SIZE + 1)
     if len(model) != TASK_SIZE or sha256(model).hexdigest() != TASK_SHA256:
         raise OSError("The Hand Landmarker asset failed validation.")
-    mp = import_module("mediapipe")
-    cv = import_module("cv2")
+    cv = _import_native("cv2")
+    mp = _import_native("mediapipe")
     vision = mp.tasks.vision
     options = vision.HandLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_buffer=model),
@@ -394,7 +408,7 @@ def open_hand_landmarker(assets: Path | None) -> Iterator[Recognize]:
 
 
 def encode_preview(bgr: Any, label: str, limit: int) -> bytes:
-    cv = import_module("cv2")
+    cv = _import_native("cv2")
     # The raw array is shared read-only with recognition. Draw only on the mirrored copy.
     preview = cv.flip(bgr, 1)
     cv.rectangle(preview, (0, HEIGHT - 40), (WIDTH, HEIGHT), (23, 27, 31), -1)
