@@ -71,6 +71,24 @@ The presence of a WCH CH340 USB-UART bridge does **not** guarantee functional so
 - Full-flash erasure (`erase-flash` / `-e`) is never executed unless both `-AllowFullErase` and `-ConfirmFullErase` are passed.
 - Passive UART0 monitoring always sets `dtr = False` and `rts = False` **before** calling `serial.open()` to prevent unintended Win32 `SetCommState` resets.
 
+## Verified Hardware Bench Record (2026-12-06 — Ticket #140 OV2640 Clock Exchange & SM-4 Latency / COM5 — PASSED)
+
+> **Device Evidence Label:** Real ESP32-CAM (`OV2640` + `ESP32-CAM-MB`) hardware measurements below are device deployment evidence, distinct from fixture/simulator checks. `ble_terminal_camera/profile.json` stays labeled `evidence_kind: "Fixture"`.
+
+- **Compilation & Flash (`esp32:esp32:esp32cam`):** Staged compilation outside Git succeeded (`1,047,984` bytes / `3,145,728` max, app SHA-256 `d189eb3f1853d2599c5131cc4762b8e66db12d1abb058f56626243b82d8d85a0`, `psram_enabled: true`). Flashed and verified on `COM5` (`esptool_default_reset` -> `esptool_run_hard_reset`, IP `192.168.1.152`, `psram_found: true`, `camera_sensor_pid: 0x0026`).
+- **Wi-Fi `/clock` Exchange (40 consecutive samples on `192.168.1.152:80/clock`):**
+  - HTTP round-trip (`received_us - sent_us` after TCP connect): `29,747` µs min / `74,848.0` µs median / `119,894` µs p95 / `134,724` µs max.
+  - Camera processing time (`camera_tx_us - camera_rx_us`): `23`–`27` µs (`23.0` µs median).
+  - Clock offset uncertainty (`high - low` incl. drift guard): `29,787` µs min / `74,978.0` µs median / `120,115` µs p95 / `134,975` µs max.
+  - Total TCP connect + HTTP `/clock` duration: `43,629` µs min / `93,221.0` µs median / `146,237` µs p95 / `170,342` µs max (validator 5-probe burst observed up to `285,103` µs).
+  - Calibrated non-qualified profile values from evidence: `camera_sync_max_rtt_us: 350000`, `clock_uncertainty_limit_us: 350000`, `camera_sync_interval_ms: 5000`.
+- **Live `:81/stream` VGA Acquisition Age & SM-4 Latency (50 consecutive `640x480` frames via `Esp32HttpCameraLink` + Pillow decode):**
+  - Stream rate: `19.02` fps (`8,156` bytes across static scene; validator 5-frame burst `9,701`–`9,824` bytes at `10.23` fps).
+  - Conservative `capture_age_bound_ms` (capture + Wi-Fi + uncertainty): `41` ms min / `98.0` ms median / `242` ms p95 / `282` ms max.
+  - JPEG decode time: `1.08` ms min / `2.35` ms median / `3.0` ms p95 / `75.99` ms max.
+  - Total camera-to-display bound (`capture_age_bound_ms + decode_ms`): `43.14` ms min / `104.17` ms median / `244.15` ms p95 / `284.13` ms max — all 50 frames within **SM-4 (`<= 500 ms`)**.
+- **Deploy Validator (`validate_camera_endpoints('192.168.1.152')`):** `passed: true` (`index_ok`, `capture_ok`, `stream_ok`, `clock_ok`, `backend_link_ok` all `true`).
+
 ## Verified Hardware Bench Record (2026-12-06 — Ticket #137 OV2640 Hardware-JPEG VGA / COM5 — PASSED)
 
 > **Device Evidence Label:** Real ESP32-CAM (`OV2640` + `ESP32-CAM-MB`) hardware measurements below are device deployment evidence, distinct from fixture/simulator checks. Wi-Fi credentials were injected transiently outside Git and redacted from all logs and reports.

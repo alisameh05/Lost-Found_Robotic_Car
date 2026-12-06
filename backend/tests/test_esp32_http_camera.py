@@ -708,8 +708,9 @@ def test_http_camera_clock_port_and_synchronize_lifecycle() -> None:
             assert await link.synchronize() is False
             assert link.clock_epoch == BOOT_ID_A
             assert link.sync_due() is False
-            assert link.clock_deadline == pytest.approx(10.001 + 1.0)
-            now += 0.500
+            interval_s = sim.profile.bound("camera_sync_interval_ms") / 1000
+            assert link.clock_deadline == pytest.approx(10.001 + interval_s)
+            now += interval_s / 2
             assert link.sync_due() is True
             assert await link.synchronize() is False
             boot_id["value"] = BOOT_ID_B
@@ -768,8 +769,8 @@ def test_http_camera_clock_exchange_rejects_invalid_and_clears_estimate(
             else:
                 delay_s = {
                     "rtt_zero": 0.0,
-                    "rtt_exceeded": 0.009,
-                    "uncertainty_exceeded": 0.003,
+                    "rtt_exceeded": (sim.profile.bound("camera_sync_max_rtt_us") + 5_000) / 1_000_000,
+                    "uncertainty_exceeded": (sim.profile.bound("clock_uncertainty_limit_us") + 5_000) / 1_000_000,
                 }.get(cur, 0.001)
                 now += delay_s
                 rx_us = 2_000_000
@@ -1068,7 +1069,7 @@ def test_http_camera_rejects_expired_sync_and_unbounded_or_old_age(case: str) ->
             try:
                 assert await link.synchronize() is False
                 if case == "expired_sync":
-                    now = 31.050  # >= camera_sync_interval_ms (1000 ms)
+                    now = 30.0 + sim.profile.bound("camera_sync_interval_ms") / 1000 + 0.050
                     expected = "expired"
                 elif case == "too_old":
                     now = 30.950  # sync still fresh (< 1000 ms), frame age >= 1500 ms
