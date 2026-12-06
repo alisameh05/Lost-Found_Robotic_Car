@@ -16,17 +16,31 @@ After pause, resume, a match, a reject or an emergency stop you must show 0 agai
 
 ## Run
 
-From the repository root, using the project runtime:
+One command, from the repository root. `run.ps1` checks the runtime, models, ports and camera, starts the
+server in this terminal and opens the browser when it is ready (default port 8766):
 
 ```powershell
 # Simulated car, real webcam and ESP32-CAM
-.\.local-runtime\venv\Scripts\python.exe prototypes\camera_object_detection\server.py --sim-car --camera-url http://<esp32-ip>
+.\prototypes\camera_object_detection\run.ps1 -CameraUrl http://<esp32-ip>
 
-# Real car (HC-05 BLE FFE0/FFE1 -> firmware/uno_serial_terminal)
-.\.local-runtime\venv\Scripts\python.exe prototypes\camera_object_detection\server.py --camera-url http://<esp32-ip>
+# Real car (HC-05 BLE FFE0/FFE1 -> firmware/uno_serial_terminal); wheels off the ground for the first test
+.\prototypes\camera_object_detection\run.ps1 -CameraUrl http://<esp32-ip> -RealCar
+
+# Unit tests only (no hardware)
+.\prototypes\camera_object_detection\run.ps1 -Test
 ```
 
-Open <http://127.0.0.1:8765>. `--camera-url` takes the camera base URL (the stream is read from
+Other launcher options: `-Port`, `-NoWebcam`, `-BleAddress`, `-NoBrowser`, `-DryRun`, and
+`-StopOldPrototype` (stops an older prototype server still listening on 8765). The launcher never stops
+anything else.
+
+To run the server directly instead:
+
+```powershell
+.\.local-runtime\venv\Scripts\python.exe prototypes\camera_object_detection\server.py --sim-car --camera-url http://<esp32-ip>
+```
+
+Open <http://127.0.0.1:8765> (or the `--port` you chose). `--camera-url` takes the camera base URL (the stream is read from
 `:81/stream`, served by `firmware/esp32_cam_serial_terminal`) or an explicit stream URL.
 Other options: `--ble-address`, `--ble-name`, `--webcam-path`, `--no-webcam`, `--model`, `--match-conf`,
 `--consecutive`, `--port`.
