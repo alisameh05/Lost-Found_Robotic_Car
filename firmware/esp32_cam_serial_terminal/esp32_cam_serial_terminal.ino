@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 #include <esp_http_server.h>
 #include <esp_random.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <inttypes.h>
@@ -49,7 +50,12 @@ constexpr uint16_t STREAM_PORT = 81;
 
 constexpr char STREAM_CONTENT_TYPE[] = "multipart/x-mixed-replace; boundary=frame";
 constexpr char STREAM_BOUNDARY[] = "\r\n--frame\r\n";
-constexpr char STREAM_PART_HEADER[] = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+constexpr char STREAM_PART_HEADER[] =
+    "Content-Type: image/jpeg\r\n"
+    "Content-Length: %u\r\n"
+    "X-LAF-Boot-Id: %s\r\n"
+    "X-LAF-Capture-Seq: %" PRIu64 "\r\n"
+    "X-LAF-Capture-Us: %" PRIu64 "\r\n\r\n";
 
 constexpr char INDEX_HTML_FMT[] = R"HTML(<!doctype html>
 <html lang="en">
@@ -88,6 +94,7 @@ bool cameraHasPsram = false;
 bool serversStarted = false;
 unsigned int sensorPid = 0;
 char bootId[33] = {0};
+uint64_t captureSeq = 0;
 
 bool ensureJpegBuffer(uint8_t **buf, size_t *cap, size_t needed) {
   if (needed == 0 || needed > MAX_JPEG_BYTES) {
@@ -115,17 +122,23 @@ bool ensureJpegBuffer(uint8_t **buf, size_t *cap, size_t needed) {
   return true;
 }
 
-bool captureCameraJpeg(uint8_t **buf, size_t *bufCap, size_t *outSize) {
+bool captureCameraJpeg(uint8_t **buf, size_t *bufCap, size_t *outSize, uint64_t *outSeq, uint64_t *outUs) {
   *outSize = 0;
+  *outSeq = 0;
+  *outUs = 0;
   camera_fb_t *fb = esp_camera_fb_get();
   if (!fb) {
     return false;
   }
+  const uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
   bool ok = false;
   if (fb->format == PIXFORMAT_JPEG && fb->len > 0 && fb->len <= MAX_JPEG_BYTES) {
     if (ensureJpegBuffer(buf, bufCap, fb->len)) {
       memcpy(*buf, fb->buf, fb->len);
       *outSize = fb->len;
+      captureSeq += 1;
+      *outSeq = captureSeq;
+      *outUs = nowUs;
       ok = true;
     }
   }
@@ -155,6 +168,55 @@ esp_err_t indexHandler(httpd_req_t *req) {
   return httpd_resp_send(req, html, static_cast<ssize_t>(written));
 }
 
+esp_err_t clockHandler(httpd_req_t *req) {
+  const uint64_t rxUs = static_cast<uint64_t>(esp_timer_get_time());
+  char reqToken[65] = {0};
+  bool hasReqToken = false;
+  const size_t reqLen = httpd_req_get_hdr_value_len(req, "X-LAF-Request");
+  if (reqLen > 0) {
+    if (reqLen > 64) {
+      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "X-LAF-Request too long");
+    }
+    if (httpd_req_get_hdr_value_str(req, "X-LAF-Request", reqToken, sizeof(reqToken)) != ESP_OK) {
+      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid X-LAF-Request");
+    }
+    for (size_t i = 0; reqToken[i] != '\0'; ++i) {
+      const unsigned char ch = static_cast<unsigned char>(reqToken[i]);
+      if (ch < 32 || ch > 126) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid X-LAF-Request");
+      }
+    }
+    hasReqToken = true;
+  }
+
+  char rxHdr[24];
+  char txHdr[24];
+  char body[160];
+  const uint64_t txUs = static_cast<uint64_t>(esp_timer_get_time());
+  snprintf(rxHdr, sizeof(rxHdr), "%" PRIu64, rxUs);
+  snprintf(txHdr, sizeof(txHdr), "%" PRIu64, txUs);
+  const int bodyLen = snprintf(
+      body,
+      sizeof(body),
+      "{\"boot_id\":\"%s\",\"camera_rx_us\":%" PRIu64 ",\"camera_tx_us\":%" PRIu64 "}",
+      bootId,
+      rxUs,
+      txUs);
+  if (bodyLen <= 0 || static_cast<size_t>(bodyLen) >= sizeof(body)) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Clock response overflow");
+  }
+
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "X-LAF-Boot-Id", bootId);
+  httpd_resp_set_hdr(req, "X-LAF-Clock-Rx-Us", rxHdr);
+  httpd_resp_set_hdr(req, "X-LAF-Clock-Tx-Us", txHdr);
+  if (hasReqToken) {
+    httpd_resp_set_hdr(req, "X-LAF-Request", reqToken);
+  }
+  return httpd_resp_send(req, body, static_cast<ssize_t>(bodyLen));
+}
+
 esp_err_t captureHandler(httpd_req_t *req) {
   if (!cameraMutex || xSemaphoreTake(cameraMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Camera busy");
@@ -162,15 +224,24 @@ esp_err_t captureHandler(httpd_req_t *req) {
   uint8_t *buf = nullptr;
   size_t bufCap = 0;
   size_t jpegSize = 0;
-  const bool ok = captureCameraJpeg(&buf, &bufCap, &jpegSize);
+  uint64_t seq = 0;
+  uint64_t capUs = 0;
+  const bool ok = captureCameraJpeg(&buf, &bufCap, &jpegSize, &seq, &capUs);
   xSemaphoreGive(cameraMutex);
   if (!ok) {
     heap_caps_free(buf);
     return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Capture failed");
   }
+  char seqHdr[24];
+  char usHdr[24];
+  snprintf(seqHdr, sizeof(seqHdr), "%" PRIu64, seq);
+  snprintf(usHdr, sizeof(usHdr), "%" PRIu64, capUs);
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "X-LAF-Boot-Id", bootId);
+  httpd_resp_set_hdr(req, "X-LAF-Capture-Seq", seqHdr);
+  httpd_resp_set_hdr(req, "X-LAF-Capture-Us", usHdr);
   const esp_err_t res = httpd_resp_send(req, reinterpret_cast<const char *>(buf), static_cast<ssize_t>(jpegSize));
   heap_caps_free(buf);
   return res;
@@ -186,20 +257,29 @@ esp_err_t streamHandler(httpd_req_t *req) {
 
   uint8_t *buf = nullptr;
   size_t bufCap = 0;
-  char partHeader[96];
+  char partHeader[256];
   while (true) {
     if (!cameraMutex || xSemaphoreTake(cameraMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
       res = ESP_FAIL;
       break;
     }
     size_t jpegSize = 0;
-    const bool ok = captureCameraJpeg(&buf, &bufCap, &jpegSize);
+    uint64_t seq = 0;
+    uint64_t capUs = 0;
+    const bool ok = captureCameraJpeg(&buf, &bufCap, &jpegSize, &seq, &capUs);
     xSemaphoreGive(cameraMutex);
     if (!ok) {
       res = ESP_FAIL;
       break;
     }
-    const int headerLen = snprintf(partHeader, sizeof(partHeader), STREAM_PART_HEADER, static_cast<unsigned>(jpegSize));
+    const int headerLen = snprintf(
+        partHeader,
+        sizeof(partHeader),
+        STREAM_PART_HEADER,
+        static_cast<unsigned>(jpegSize),
+        bootId,
+        seq,
+        capUs);
     if (headerLen <= 0 || static_cast<size_t>(headerLen) >= sizeof(partHeader)) {
       res = ESP_FAIL;
       break;
@@ -223,7 +303,7 @@ bool startCameraServers() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = HTTP_PORT;
   config.ctrl_port = 32768;
-  config.max_uri_handlers = 4;
+  config.max_uri_handlers = 6;
   config.max_open_sockets = 4;
   config.lru_purge_enable = true;
   config.recv_wait_timeout = 2;
@@ -235,8 +315,10 @@ bool startCameraServers() {
   }
   const httpd_uri_t indexUri = { .uri = "/", .method = HTTP_GET, .handler = indexHandler, .user_ctx = nullptr };
   const httpd_uri_t captureUri = { .uri = "/capture", .method = HTTP_GET, .handler = captureHandler, .user_ctx = nullptr };
+  const httpd_uri_t clockUri = { .uri = "/clock", .method = HTTP_GET, .handler = clockHandler, .user_ctx = nullptr };
   if (httpd_register_uri_handler(cameraHttpd, &indexUri) != ESP_OK ||
-      httpd_register_uri_handler(cameraHttpd, &captureUri) != ESP_OK) {
+      httpd_register_uri_handler(cameraHttpd, &captureUri) != ESP_OK ||
+      httpd_register_uri_handler(cameraHttpd, &clockUri) != ESP_OK) {
     httpd_stop(cameraHttpd);
     return false;
   }
