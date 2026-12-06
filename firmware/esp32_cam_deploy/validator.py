@@ -6,6 +6,7 @@ import asyncio
 import http.client
 import re
 import socket
+import statistics
 import sys
 import time
 from collections.abc import Callable
@@ -18,9 +19,14 @@ from PIL import Image
 from .diagnostics import DiagnosticLogger
 from .discovery import REPO_ROOT
 
-MAX_JPEG_BYTES = 64 * 1024
-EXPECTED_QVGA_SIZE = (320, 240)
+MAX_JPEG_BYTES = 120 * 1024
+EXPECTED_VGA_SIZE = (640, 480)
 _BOUNDARY_RE = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
+_INDEX_PID_RE = re.compile(r"Sensor PID:\s*(0x[0-9a-fA-F]+)", re.IGNORECASE)
+_INDEX_RES_RE = re.compile(r"Resolution:\s*(\d+x\d+)", re.IGNORECASE)
+_INDEX_QUALITY_RE = re.compile(r"JPEG quality:\s*(\d+)", re.IGNORECASE)
+_INDEX_PSRAM_RE = re.compile(r"PSRAM:\s*(yes|no)", re.IGNORECASE)
+_INDEX_BOOT_ID_RE = re.compile(r"Boot ID:\s*([0-9a-fA-F]{32})", re.IGNORECASE)
 _T = TypeVar("_T")
 
 
@@ -41,6 +47,10 @@ class EndpointValidationResult:
     stream_url: str = ""
     capture_url: str = ""
     errors: list[str] = field(default_factory=list)
+    stream_fps: float | None = None
+    stream_frame_min_bytes: int | None = None
+    stream_frame_median_bytes: float | None = None
+    stream_frame_max_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize validation results for structured JSON reporting."""
@@ -51,7 +61,7 @@ def decode_and_verify_jpeg(
     payload: bytes,
     *,
     max_bytes: int = MAX_JPEG_BYTES,
-    expected_size: tuple[int, int] | None = EXPECTED_QVGA_SIZE,
+    expected_size: tuple[int, int] | None = EXPECTED_VGA_SIZE,
 ) -> tuple[int, int]:
     """Verify JPEG SOI/EOI markers, size bound, Pillow decode, and dimensions."""
     if not payload:
@@ -207,14 +217,17 @@ def _read_stream_frames(
     port: int,
     path: str,
     *,
-    min_frames: int = 2,
+    min_frames: int = 5,
     timeout_s: float = 10.0,
     max_jpeg_bytes: int = MAX_JPEG_BYTES,
-    expected_size: tuple[int, int] | None = EXPECTED_QVGA_SIZE,
-) -> list[tuple[int, int]]:
-    """Connect to the MJPEG stream and verify at least min_frames valid JPEG parts."""
-    deadline = time.monotonic() + timeout_s
+    expected_size: tuple[int, int] | None = EXPECTED_VGA_SIZE,
+) -> tuple[list[tuple[int, int]], list[int], float]:
+    """Connect to the MJPEG stream, verify at least min_frames JPEG parts, and measure FPS/sizes."""
+    stream_started = time.monotonic()
+    deadline = stream_started + timeout_s
     verified_dims: list[tuple[int, int]] = []
+    frame_sizes: list[int] = []
+    frame_times: list[float] = []
     with socket.create_connection((host, port), timeout=timeout_s) as sock:
         sock.settimeout(timeout_s)
         req = (
@@ -279,8 +292,14 @@ def _read_stream_frames(
             verified_dims.append(
                 decode_and_verify_jpeg(frame, max_bytes=max_jpeg_bytes, expected_size=expected_size)
             )
+            frame_sizes.append(len(frame))
+            frame_times.append(time.monotonic())
 
-    return verified_dims
+    span = frame_times[-1] - frame_times[0] if len(frame_times) >= 2 else 0.0
+    if span <= 0:
+        span = max((frame_times[-1] - stream_started) if frame_times else 0.0, 1e-6)
+    fps = round((len(frame_times) - 1) / span, 2) if len(frame_times) >= 2 else 0.0
+    return verified_dims, frame_sizes, fps
 
 
 async def _verify_backend_link_async(stream_url: str, capture_url: str) -> tuple[int, int]:
@@ -332,7 +351,8 @@ def validate_camera_endpoints(
     stream_port: int = 81,
     logger: DiagnosticLogger | None = None,
     timeout_s: float = 8.0,
-    expected_size: tuple[int, int] | None = EXPECTED_QVGA_SIZE,
+    expected_size: tuple[int, int] | None = EXPECTED_VGA_SIZE,
+    stream_sample_frames: int = 5,
 ) -> EndpointValidationResult:
     """Validate /, /capture, :81/stream, and backend Esp32HttpCameraLink compatibility."""
     errors: list[str] = []
@@ -351,6 +371,26 @@ def validate_camera_endpoints(
             raise ValueError(f"GET / returned unexpected Content-Type {ctype!r}")
         if ":81/stream" not in html or "/capture" not in html:
             raise ValueError("GET / HTML preview is missing expected :81/stream or /capture references.")
+        text = re.sub(r"<[^>]+>", " ", html)
+        missing_fields: list[str] = []
+        if not _INDEX_PID_RE.search(text):
+            missing_fields.append("Sensor PID")
+        res_match = _INDEX_RES_RE.search(text)
+        if not res_match:
+            missing_fields.append("Resolution")
+        if not _INDEX_QUALITY_RE.search(text):
+            missing_fields.append("JPEG quality")
+        if not _INDEX_PSRAM_RE.search(text):
+            missing_fields.append("PSRAM")
+        if not _INDEX_BOOT_ID_RE.search(text):
+            missing_fields.append("Boot ID")
+        if missing_fields:
+            raise ValueError(f"GET / HTML preview is missing status fields: {', '.join(missing_fields)}")
+        if expected_size is not None:
+            assert res_match is not None
+            expected_res = f"{expected_size[0]}x{expected_size[1]}"
+            if res_match.group(1).lower() != expected_res:
+                raise ValueError(f"GET / reported resolution {res_match.group(1)}, expected {expected_res}.")
         return True
 
     def check_capture() -> tuple[int, tuple[int, int]]:
@@ -371,15 +411,23 @@ def validate_camera_endpoints(
     capture_size = capture_res[0] if capture_res is not None else None
     capture_dims = capture_res[1] if capture_res is not None else None
 
-    dims_list = _retry_step(
+    stream_res = _retry_step(
         f"GET :{stream_port}/stream",
         lambda: _read_stream_frames(
-            ip_address, stream_port, "/stream", min_frames=2, timeout_s=timeout_s, expected_size=expected_size
+            ip_address,
+            stream_port,
+            "/stream",
+            min_frames=stream_sample_frames,
+            timeout_s=timeout_s,
+            expected_size=expected_size,
         ),
         errors,
     )
-    stream_frames = len(dims_list) if dims_list is not None else 0
-    stream_ok = stream_frames >= 2
+    dims_list = stream_res[0] if stream_res is not None else []
+    stream_sizes = stream_res[1] if stream_res is not None else []
+    stream_fps = stream_res[2] if stream_res is not None else None
+    stream_frames = len(dims_list)
+    stream_ok = stream_frames >= stream_sample_frames
 
     backend_dims: tuple[int, int] | None = None
     backend_ok = False
@@ -405,6 +453,10 @@ def validate_camera_endpoints(
         stream_url=stream_url,
         capture_url=capture_url,
         errors=errors,
+        stream_fps=stream_fps,
+        stream_frame_min_bytes=min(stream_sizes) if stream_sizes else None,
+        stream_frame_median_bytes=float(statistics.median(stream_sizes)) if stream_sizes else None,
+        stream_frame_max_bytes=max(stream_sizes) if stream_sizes else None,
     )
     if logger is not None:
         logger.log(
