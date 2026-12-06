@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import socket
 import sys
 from contextlib import contextmanager, nullcontext
@@ -25,7 +26,9 @@ from backend.app.ble_terminal_link import (
     BleTarget,
     BleTerminalCommandLink,
     BleTerminalTransport,
+    ProximityRxDiagnostics,
     ble_terminal_opener,
+    classify_proximity_line,
     normalize_ble_address,
     open_ble_terminal,
     parse_proximity_line,
@@ -34,6 +37,15 @@ from backend.app.config import Config
 from backend.app.controller import Controller
 from backend.app.gestures import Pose
 from backend.app.main import create_app
+from backend.app.simulation import (
+    BLE_TERMINAL_CAMERA_PROFILE_NAME,
+    BLE_TERMINAL_PROFILE_NAME,
+    FIXTURES,
+    ProximityAdvisory,
+    ProximitySample,
+    QualificationProfile,
+    load_simulation,
+)
 from backend.tests.device_documents import device_documents, write_device_documents
 from backend.tests.test_controller import SERIAL, bt_device, device, fresh_reports
 from backend.tests.test_realtime import acquire_body, auth, heartbeat, validate, wait_for
@@ -1071,3 +1083,226 @@ def test_ble_terminal_live_http_camera_lifecycle_and_device_mode_isolation(
         assert server.connections == before_connections
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("folder", ["ble_terminal", "ble_terminal_camera"])
+def test_ble_terminal_profiles_validate_with_hc_sr04_rated_range(folder: str) -> None:
+    root = FIXTURES / folder
+    document = json.loads((root / "profile.json").read_text(encoding="utf-8"))
+    evidence, interfaces = ((root / name).read_text(encoding="utf-8").encode("utf-8")
+                            for name in ("evidence.json", "interfaces.json"))
+    profile = QualificationProfile.validate(document, evidence, interfaces)
+    assert profile.values["evidence_kind"] == "Fixture"
+    assert profile.bound("proximity_max_distance_mm") == 4000
+    assert profile.bound("proximity_warning_mm") == 200
+    assert profile.bound("proximity_clear_mm") == 300
+    assert profile.bound("proximity_clear_samples") == 3
+    assert profile.bound("proximity_sample_deadline_ms") == 1000
+
+
+@pytest.mark.parametrize("selection", [BLE_TERMINAL_PROFILE_NAME, BLE_TERMINAL_CAMERA_PROFILE_NAME])
+def test_ble_terminal_advisory_accepts_open_room_distances_and_fails_closed(selection: str) -> None:
+    simulation = load_simulation(selection)
+    assert simulation is not None
+    advisory = ProximityAdvisory(simulation.profile)
+    sequence = 0
+
+    def observe(distance: int | None, at: float) -> dict[str, object]:
+        nonlocal sequence
+        sequence += 1
+        advisory.observe(ProximitySample("ble-terminal-1", sequence, at, distance), at, 1_000_000)
+        return advisory.payload
+
+    now = 1.0
+    for distance in (2001, 3000, 4000):
+        now += 0.25
+        payload = observe(distance, now)
+    assert payload["state"] == "Clear" and payload["distance_mm"] == 4000
+
+    now += 0.25
+    assert observe(4001, now)["state"] == "Unknown"  # Beyond the HC-SR04 rated range.
+    for distance in (2500, 3500):
+        now += 0.25
+        assert observe(distance, now)["state"] == "Unknown"
+    now += 0.25
+    assert observe(3999, now)["state"] == "Clear"
+
+    now += 0.25
+    payload = observe(None, now)  # D:ERR
+    assert payload["state"] == "Unknown" and payload["distance_mm"] is None
+
+    for distance in (150, 2001, 2001):
+        now += 0.25
+        payload = observe(distance, now)
+    assert payload["state"] == "Warning" and payload["warning_latched"] is True
+    now += 0.25
+    assert observe(2001, now)["state"] == "Clear"
+
+    advisory.expire(now + 1.0)  # Stale beyond proximity_sample_deadline_ms.
+    assert advisory.payload["state"] == "Unknown" and advisory.payload["distance_mm"] is None
+
+
+def test_ble_terminal_transport_subscribes_with_indicate_only_characteristic(caplog: pytest.LogCaptureFixture) -> None:
+    pytest.importorskip("bleak")
+    client = Mock(connect=AsyncMock(), start_notify=AsyncMock(), write_gatt_char=AsyncMock())
+    characteristic = client.services.get_service.return_value.get_characteristic.return_value
+    characteristic.properties = ["write-without-response", "indicate"]
+    client.is_connected = True
+
+    with caplog.at_level(logging.INFO, logger=ble_terminal_link.__name__), asyncio.Runner() as runner:
+        transport = BleTerminalTransport(runner, client, 0.2)
+        runner.run(transport.connect())
+        client.start_notify.assert_awaited_once()
+        assert client.start_notify.await_args.args[0] is characteristic
+        assert transport.subscribed is True
+        assert transport.properties == frozenset({"write-without-response", "indicate"})
+        assert "indicate, write-without-response" in caplog.text
+
+        client.start_notify.await_args.args[1](characteristic, bytearray(b"\nD:2500\n"))
+        assert transport.read() == b"\nD:2500\n"
+
+
+def test_ble_terminal_transport_warns_without_notify_or_indicate(caplog: pytest.LogCaptureFixture) -> None:
+    pytest.importorskip("bleak")
+    client = Mock(connect=AsyncMock(), start_notify=AsyncMock(), write_gatt_char=AsyncMock())
+    characteristic = client.services.get_service.return_value.get_characteristic.return_value
+    characteristic.properties = ["write"]
+    client.is_connected = True
+
+    with caplog.at_level(logging.INFO, logger=ble_terminal_link.__name__), asyncio.Runner() as runner:
+        transport = BleTerminalTransport(runner, client, 0.2)
+        runner.run(transport.connect())
+        client.start_notify.assert_not_awaited()
+        assert transport.subscribed is False
+        assert "neither notify nor indicate" in caplog.text
+
+
+@pytest.mark.parametrize("line, expected", [
+    (b"D:150", ("valid", 150)),
+    (b"D:4000\r", ("valid", 4000)),
+    (b"D:4001", ("out_of_range", 4001)),
+    (b"D:0", ("out_of_range", 0)),
+    (b"D:ERR", ("error", None)),
+    (b"S", ("other", None)),
+    (b"D:12345", ("other", None)),
+])
+def test_classify_proximity_line(line: bytes, expected: tuple[str, int | None]) -> None:
+    assert classify_proximity_line(line, 4000) == expected
+
+
+def test_proximity_rx_diagnostics_log_transitions_without_per_sample_spam(caplog: pytest.LogCaptureFixture) -> None:
+    logger = logging.getLogger("test.proximity.diagnostics")
+    diagnostics = ProximityRxDiagnostics(4000, silence_seconds=2.0, logger=logger)
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        diagnostics.connected(0.0)
+        diagnostics.tick(1.0)
+        assert caplog.records == []
+        diagnostics.tick(2.5)
+        diagnostics.tick(3.0)
+        assert len(caplog.records) == 1 and "no BLE RX bytes" in caplog.text
+
+        for index in range(20):
+            diagnostics.raw(7)
+            diagnostics.line(b"D:1500", 3.0 + index * 0.25)
+            diagnostics.line(b"S", 3.0 + index * 0.25)  # Command echoes never change the state.
+        assert len(caplog.records) == 2 and "valid HC-SR04 reading received (1500 mm)" in caplog.text
+
+        for _ in range(5):
+            diagnostics.line(b"D:ERR", 9.0)
+        diagnostics.line(b"D:4500", 9.25)
+        diagnostics.line(b"D:4700", 9.5)
+        diagnostics.line(b"D:300", 9.75)
+        messages = [record.getMessage() for record in caplog.records]
+        assert len(messages) == 5
+        assert "D:ERR received" in messages[2]
+        assert "4500 mm is outside the advisory range 1..4000 mm" in messages[3]
+        assert "valid HC-SR04 reading received (300 mm)" in messages[4]
+
+        diagnostics.tick(12.0)
+        diagnostics.tick(13.0)
+        assert len(caplog.records) == 6 and "RX bytes received" in caplog.records[-1].getMessage()
+        assert diagnostics.state == "silent"
+
+        diagnostics.connected(20.0)  # A reconnect re-arms the first-reading diagnostic.
+        diagnostics.line(b"D:300", 20.1)
+        assert len(caplog.records) == 7
+
+
+def test_ble_terminal_link_logs_proximity_rx_transitions_once(caplog: pytest.LogCaptureFixture) -> None:
+    transport = FakeTerminalTransport()
+
+    @contextmanager
+    def open_transport():
+        yield transport
+
+    link = BleTerminalCommandLink(open_transport, renew_interval=0.02, advisory_max_mm=4000)
+    with caplog.at_level(logging.INFO, logger=ble_terminal_link.__name__):
+        link.start()
+        try:
+            wait_until(lambda: link.probe() and transport.writes == [STOP_BYTE])
+            collected: list[ProximitySample | None] = []
+            transport.push_rx(b"\nD:2500\n\nD:2600\n\nD:2700\n\nD:4500\n\nD:ERR\n")
+            wait_until(lambda: (collected.extend(link.take_proximity()) or len(collected) >= 5))
+            assert [sample.distance_mm for sample in collected if sample is not None] == [2500, 2600, 2700, 4500, None]
+        finally:
+            link.close()
+    telemetry = [record.getMessage() for record in caplog.records if "proximity telemetry" in record.getMessage()]
+    assert len(telemetry) == 3
+    assert "(2500 mm)" in telemetry[0]
+    assert "4500 mm is outside" in telemetry[1]
+    assert "D:ERR" in telemetry[2]
+
+
+class FakeDiagnosticTransport:
+    def __init__(self, chunks: list[bytes], properties: frozenset[str] = frozenset({"write", "notify"})) -> None:
+        self.properties = properties
+        self.subscribed = bool({"notify", "indicate"} & properties)
+        self._chunks = chunks
+        self.writes: list[bytes] = []
+
+    def wait(self, timeout: float) -> bool:
+        return True
+
+    def read(self) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+
+
+def test_diagnose_proximity_cli_is_read_only_and_reports_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = FakeDiagnosticTransport([b"S\nD:15", b"00\nD:ERR\n", b"D:4500\n"])
+    opened: list[tuple[str | None, str]] = []
+
+    @contextmanager
+    def fake_open(address: str | None, name: str = "HC-05", **_: object):
+        opened.append((address, name))
+        yield transport
+
+    ticks = iter(range(100))
+    monkeypatch.setattr(ble_terminal_link, "open_ble_terminal", fake_open)
+    lines: list[str] = []
+    code = ble_terminal_link.diagnose_proximity(
+        None, "HC-05", seconds=50, advisory_max_mm=4000, out=lines.append, clock=lambda: float(next(ticks)),
+    )
+    assert code == 0
+    assert opened == [(None, "HC-05")]
+    assert transport.writes == []  # The probe never sends motor or stop bytes.
+    output = "\n".join(lines)
+    assert "FFE1 properties: notify, write" in output
+    assert "Subscribed to notify/indicate: True" in output
+    assert "raw=b'D:1500' kind=valid value=1500 mm" in output
+    assert "raw=b'D:ERR' kind=error" in output
+    assert "raw=b'D:4500' kind=out_of_range value=4500 mm" in output
+    assert "1 valid, 1 D:ERR, 1 out of range (1..4000 mm), 1 other lines" in output
+
+    silent = FakeDiagnosticTransport([], frozenset({"write"}))
+    monkeypatch.setattr(ble_terminal_link, "open_ble_terminal", lambda *_a, **_k: nullcontext(silent))
+    assert ble_terminal_link.main(["--diagnose-proximity", "--seconds", "0.05"]) == 1
+    assert silent.writes == []
+
+    def unavailable(*_a: object, **_k: object):
+        raise OSError("not found")
+
+    monkeypatch.setattr(ble_terminal_link, "open_ble_terminal", unavailable)
+    assert ble_terminal_link.main([]) == 2

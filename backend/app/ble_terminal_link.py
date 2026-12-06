@@ -1,5 +1,6 @@
 """Direct Serial Bluetooth Terminal (ASCII F/B/L/R/S) adapter over Windows BLE GATT FFE0/FFE1."""
 
+import argparse
 import asyncio
 import logging
 import re
@@ -46,6 +47,8 @@ POLL_INTERVAL = 0.05
 RX_BUFFER_LIMIT = 1024
 PROXIMITY_LINE_LIMIT = 64
 PROXIMITY_MAX_DISTANCE_MM = 6000
+PROXIMITY_SILENCE_SECONDS = 3.0
+DIAGNOSE_SECONDS = 10.0
 
 BleAddressType = Literal["public", "random"] | None
 
@@ -59,6 +62,22 @@ _MAC_COLON = re.compile(r"(?:^|[-_\\])([0-9a-f]{2}(?:[:-][0-9a-f]{2}){5})(?:$|\\
 _MAC_PLAIN = re.compile(r"(?:^|DEV_)([0-9a-f]{12})(?:$|\\)", re.IGNORECASE)
 _PROX_VALUE = re.compile(rb"^D:(\d{1,4})$")
 _PROX_ERR = re.compile(rb"^D:ERR$")
+
+
+ProximityLineKind = Literal["valid", "error", "out_of_range", "other"]
+
+
+def classify_proximity_line(
+    line: bytes, advisory_max_mm: int = PROXIMITY_MAX_DISTANCE_MM,
+) -> tuple[ProximityLineKind, int | None]:
+    """Classify one RX line for diagnostics: a valid reading, D:ERR, an out-of-range D:<mm>, or other bytes."""
+    text = line.strip()
+    if _PROX_ERR.fullmatch(text):
+        return ("error", None)
+    if match := _PROX_VALUE.fullmatch(text):
+        value = int(match.group(1))
+        return ("valid" if 1 <= value <= advisory_max_mm else "out_of_range", value)
+    return ("other", None)
 
 
 def parse_proximity_line(line: bytes) -> tuple[bool, int | None]:
@@ -168,6 +187,67 @@ async def resolve_ble_address(address: str | None, name: str) -> str | None:
     return target.address if target is not None else None
 
 
+class ProximityRxDiagnostics:
+    """Edge-triggered proximity telemetry diagnostics: log each state change once, never every sample."""
+
+    def __init__(
+        self,
+        advisory_max_mm: int = PROXIMITY_MAX_DISTANCE_MM,
+        *,
+        silence_seconds: float = PROXIMITY_SILENCE_SECONDS,
+        logger: logging.Logger = LOGGER,
+    ) -> None:
+        self._advisory_max_mm = advisory_max_mm
+        self._silence_seconds = silence_seconds
+        self._logger = logger
+        self.state: str | None = None
+        self._rx_bytes = 0
+        self._quiet_since = 0.0
+
+    def connected(self, now: float) -> None:
+        self.state = None
+        self._rx_bytes = 0
+        self._quiet_since = now
+
+    def raw(self, count: int) -> None:
+        self._rx_bytes += count
+
+    def line(self, line: bytes, now: float) -> None:
+        kind, value = classify_proximity_line(line, self._advisory_max_mm)
+        if kind == "other":
+            return  # Command echoes and noise neither prove nor disprove proximity telemetry.
+        self._quiet_since = now
+        if kind == self.state:
+            return
+        self.state = kind
+        if kind == "valid":
+            self._logger.info("HC-05 BLE proximity telemetry: valid HC-SR04 reading received (%d mm)", value)
+        elif kind == "error":
+            self._logger.warning(
+                "HC-05 BLE proximity telemetry: D:ERR received (no echo, unplugged sensor, or Echo stuck HIGH)",
+            )
+        else:
+            self._logger.warning(
+                "HC-05 BLE proximity telemetry: reading %d mm is outside the advisory range 1..%d mm",
+                value, self._advisory_max_mm,
+            )
+
+    def tick(self, now: float) -> None:
+        if self.state == "silent" or now - self._quiet_since < self._silence_seconds:
+            return
+        self.state = "silent"
+        if self._rx_bytes == 0:
+            self._logger.warning(
+                "HC-05 BLE proximity telemetry: no BLE RX bytes for %.1fs; check the FFE1 notify/indicate "
+                "subscription and that the Uno serial-terminal firmware is running", self._silence_seconds,
+            )
+        else:
+            self._logger.warning(
+                "HC-05 BLE proximity telemetry: no D:<mm> or D:ERR lines for %.1fs (%d RX bytes received); "
+                "readings are stale", self._silence_seconds, self._rx_bytes,
+            )
+
+
 class TerminalTransport(Protocol):
     def write(self, data: bytes) -> None: ...
     def poll(self) -> bool: ...
@@ -189,6 +269,8 @@ class BleTerminalTransport:
         self._async_wake: asyncio.Event | None = None
         self._rx_lock = Lock()
         self._received: deque[int] = deque(maxlen=RX_BUFFER_LIMIT)
+        self.properties: frozenset[str] = frozenset()
+        self.subscribed = False
 
     def handle_disconnect(self, _client: Any = None) -> None:
         self._disconnected = True
@@ -213,8 +295,16 @@ class BleTerminalTransport:
         # Prefer write-without-response when supported to avoid ATT write-response stalls
         # while HC-SR04 proximity notifications stream over half-duplex UART.
         self._use_response = "write-without-response" not in props
-        if "notify" in props:
+        self.properties = frozenset(props)
+        LOGGER.info("HC-05 BLE FFE1 characteristic properties: %s", ", ".join(sorted(props)))
+        # Bleak subscribes with notifications when offered and falls back to indications otherwise.
+        if {"notify", "indicate"} & props:
             await asyncio.wait_for(self._client.start_notify(endpoint, self._notification), NOTIFY_TIMEOUT)
+            self.subscribed = True
+        else:
+            LOGGER.warning(
+                "HC-05 BLE FFE1 supports neither notify nor indicate; proximity telemetry cannot be received",
+            )
         self._characteristic = endpoint
 
     def _notification(self, _: "BleakGATTCharacteristic", chunk: bytearray) -> None:
@@ -402,6 +492,8 @@ class BleTerminalCommandLink:
         reconnect_delay: float = RECONNECT_DELAY,
         max_reconnect_delay: float = RECONNECT_MAX_DELAY,
         stable_seconds: float = STABLE_CONNECTION_SECONDS,
+        advisory_max_mm: int = PROXIMITY_MAX_DISTANCE_MM,
+        proximity_silence_seconds: float = PROXIMITY_SILENCE_SECONDS,
     ):
         self._open = open_transport
         self._clock = clock
@@ -428,6 +520,7 @@ class BleTerminalCommandLink:
         self._proximity_sequence = 0
         self._source_epoch = ""
         self._rx_lines = _BoundedLineBuffer()
+        self._rx_diagnostics = ProximityRxDiagnostics(advisory_max_mm, silence_seconds=proximity_silence_seconds)
 
     def _signal_worker(self) -> None:
         self._wake.set()
@@ -513,7 +606,10 @@ class BleTerminalCommandLink:
             return samples
 
     def _drain_proximity(self, transport: TerminalTransport) -> None:
-        for line in self._rx_lines.feed(transport.read()):
+        data = transport.read()
+        self._rx_diagnostics.raw(len(data))
+        for line in self._rx_lines.feed(data):
+            self._rx_diagnostics.line(line, self._clock())
             recognized, distance_mm = parse_proximity_line(line)
             if recognized:
                 self._proximity_sequence += 1
@@ -542,6 +638,7 @@ class BleTerminalCommandLink:
         self._proximity_sequence = 0
         transport.write(STOP_BYTE)
         now = self._clock()
+        self._rx_diagnostics.connected(now)
         next_keepalive = now + self._keepalive_interval
         with self._lock:
             self._active_transport = transport
@@ -553,6 +650,7 @@ class BleTerminalCommandLink:
             if not transport.poll():
                 raise OSError("The BLE serial terminal link disconnected")
             self._drain_proximity(transport)
+            self._rx_diagnostics.tick(self._clock())
             self._wake.clear()
             with self._lock:
                 stop = self._stop_requested
@@ -625,3 +723,65 @@ class BleTerminalCommandLink:
                 backoff = min(self._max_reconnect_delay, backoff * 2)
             else:
                 self._disconnect()
+
+
+def diagnose_proximity(
+    address: str | None,
+    name: str = "HC-05",
+    *,
+    seconds: float = DIAGNOSE_SECONDS,
+    advisory_max_mm: int = PROXIMITY_MAX_DISTANCE_MM,
+    out: Callable[[str], None] = print,
+    clock: Callable[[], float] = monotonic,
+) -> int:
+    """Read-only bench probe: connect, print FFE1 properties and raw/parsed proximity lines; never writes."""
+    counts: dict[str, int] = {"valid": 0, "error": 0, "out_of_range": 0, "other": 0}
+    rx_bytes = 0
+    lines = _BoundedLineBuffer()
+    with open_ble_terminal(address, name) as transport:
+        out(f"FFE1 properties: {', '.join(sorted(transport.properties)) or '<none>'}")
+        out(f"Subscribed to notify/indicate: {transport.subscribed}")
+        started = clock()
+        while (elapsed := clock() - started) < seconds:
+            if not transport.wait(min(0.25, max(0.0, seconds - elapsed))):
+                out("BLE link disconnected")
+                break
+            data = transport.read()
+            rx_bytes += len(data)
+            for line in lines.feed(data):
+                kind, value = classify_proximity_line(line, advisory_max_mm)
+                counts[kind] += 1
+                parsed = f"{value} mm" if value is not None else "-"
+                out(f"{clock() - started:7.2f}s raw={line!r} kind={kind} value={parsed}")
+    out(
+        f"Summary: {rx_bytes} RX bytes, {counts['valid']} valid, {counts['error']} D:ERR, "
+        f"{counts['out_of_range']} out of range (1..{advisory_max_mm} mm), {counts['other']} other lines",
+    )
+    if rx_bytes == 0:
+        out("No RX bytes: check FFE1 notify/indicate support, HC-05 pairing, and the Uno serial-terminal firmware.")
+    elif counts["valid"] == 0:
+        out("No valid readings: check HC-SR04 wiring (Trig D12, Echo D13, 5 V, GND).")
+    return 0 if counts["valid"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m backend.app.ble_terminal_link",
+        description="Read-only HC-05 BLE proximity telemetry probe. Sends no motor commands.",
+    )
+    parser.add_argument("--diagnose-proximity", action="store_true", help="listen for proximity lines (default)")
+    parser.add_argument("--address", default=None, help="HC-05 BLE address (default: resolve by name)")
+    parser.add_argument("--name", default="HC-05", help="paired BLE device name (default: HC-05)")
+    parser.add_argument("--seconds", type=float, default=DIAGNOSE_SECONDS, help="listen duration")
+    parser.add_argument("--max-mm", type=int, default=4000, help="advisory maximum distance in mm")
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        return diagnose_proximity(args.address, args.name, seconds=args.seconds, advisory_max_mm=args.max_mm)
+    except OSError as error:
+        print(f"BLE link unavailable: {error}")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

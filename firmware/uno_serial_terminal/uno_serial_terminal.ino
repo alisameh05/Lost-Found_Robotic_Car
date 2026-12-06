@@ -18,7 +18,8 @@ constexpr unsigned long BT_BAUD = 9600UL;
 constexpr uint8_t PIN_TRIG = 12;
 constexpr uint8_t PIN_ECHO = 13;
 constexpr unsigned long PROX_INTERVAL_MS = 250UL;
-constexpr unsigned long ECHO_MIN_RISE_DELAY_US = 100UL;
+// Only rejects spikes inside the 10 us trigger window; genuine HC-SR04 echo edges come later.
+constexpr unsigned long ECHO_MIN_RISE_DELAY_US = 20UL;
 constexpr unsigned long ECHO_RISE_TIMEOUT_US = 2000UL;
 constexpr unsigned long ECHO_MIN_PULSE_US = 60UL;
 constexpr unsigned long ECHO_FALL_TIMEOUT_US = 25000UL;
@@ -71,12 +72,10 @@ void stepProximity() {
       if (bt.available() == 0 && (millis() - lastProxMs >= PROX_INTERVAL_MS)) {
         lastProxMs = millis();
 
-        // Detect an unplugged/floating Echo pin (connected HC-SR04 drives Echo LOW when idle).
-        pinMode(PIN_ECHO, INPUT_PULLUP);
-        delayMicroseconds(20);
-        const int pullupRead = digitalRead(PIN_ECHO);
-        pinMode(PIN_ECHO, INPUT);
-        if (pullupRead != LOW || digitalRead(PIN_ECHO) != LOW) {
+        // A connected HC-SR04 holds Echo LOW between pings. Echo stays a plain INPUT (as in
+        // firmware/uno/proximity.cpp); if it is stuck HIGH, report an error and skip this trigger.
+        // An unplugged sensor never produces a valid echo and fails closed via the rise/fall timeouts.
+        if (digitalRead(PIN_ECHO) != LOW) {
           bt.print(F("\nD:ERR\n"));
           break;
         }

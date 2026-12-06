@@ -85,7 +85,9 @@ function DeviceReadiness({ view, readiness, refresh }: {
   const unavailable = activeModeUnavailable
     ? observations?.filter(({ status }) => status === "Unavailable").map(({ component }) => component) ?? []
     : summary.unavailable;
-  const extraUnavailable = unavailable.filter((component) => !featuredPaths.includes(component));
+  // Idle workspace checks awaiting Search Setup are not failures; the readiness notice explains them.
+  const extraUnavailable = unavailable.filter((component) => !featuredPaths.includes(component)
+    && !summary.awaitingSetup?.includes(component));
 
   return <section className={styles.devices} aria-labelledby="dashboard-readiness">
     <h2 id="dashboard-readiness">Device readiness</h2>

@@ -64,7 +64,7 @@ def fresh_reports(devices: list[DeviceState]) -> tuple[DeviceState, ...]:
         updated: list[bytes] = []
         for index, report in enumerate(device_state.reports):
             t_bytes = ((tick + index) % 65536).to_bytes(2, "little")
-            if transport == "bluetooth" and native.BT_REPORT_SIZE <= len(report) <= native.BT_MAX_REPORT_SIZE:
+            if transport == "bluetooth" and len(report) in native.BT_REPORT_SIZES:
                 updated.append(report[:12] + t_bytes + report[14:])
             else:
                 updated.append(report[:10] + t_bytes + report[12:])
@@ -233,19 +233,28 @@ def test_path_transport_and_bluetooth_report_decoding() -> None:
     assert native.decode_ps4_report(usb_raw[0], "usb") == (0, "forward")
     assert native.decode_ps4_report(usb_raw[0], "bluetooth") is None
 
-    for size in (78, 79, 80, native.BT_MAX_REPORT_SIZE):
+    assert native.BT_REPORT_SIZES == (78, 547)
+    assert native.MAX_REPORT_SIZE + 1 == 548  # Non-truncating read buffer for Windows BTHHID reports.
+    for size in native.BT_REPORT_SIZES:
         for report_id in (0x11, 0x12, 0x13, 0x14):
             assert native.decode_ps4_report(bt_report(report_id=report_id, tick=42, size=size), "bluetooth") == (42, "neutral")
         for button, intent in [(11, "forward"), (12, "backward"), (13, "left"), (14, "right")]:
             assert native.decode_ps4_report(bt_report(button, tick=99, size=size), "bluetooth") == (99, intent)
-    assert native.decode_ps4_report(bt_report(11, 14, tick=101), "bluetooth") == (101, "invalid")
-    assert native.decode_ps4_report(bt_report(11, 14, 1, tick=102), "bluetooth") == (102, "emergency")
-    assert native.decode_ps4_report(bt_report(3, tick=103), "bluetooth") == (103, "neutral")
-    assert native.decode_ps4_report(bt_report(11, hid_present=False), "bluetooth") is None
-    assert native.decode_ps4_report(bt_report(11, disconnected=True), "bluetooth") is None
-    assert native.decode_ps4_report(bt_report(11, report_id=0x15), "bluetooth") is None
+        assert native.decode_ps4_report(bt_report(11, 14, tick=101, size=size), "bluetooth") == (101, "invalid")
+        assert native.decode_ps4_report(bt_report(11, 14, 1, tick=102, size=size), "bluetooth") == (102, "emergency")
+        assert native.decode_ps4_report(bt_report(1, tick=104, size=size), "bluetooth") == (104, "emergency")
+        assert native.decode_ps4_report(bt_report(3, tick=103, size=size), "bluetooth") == (103, "neutral")
+        # The 16-bit hardware tick advances and wraps exactly as in 78-byte reports.
+        assert native.decode_ps4_report(bt_report(tick=65535, size=size), "bluetooth") == (65535, "neutral")
+        assert native.decode_ps4_report(bt_report(tick=65536, size=size), "bluetooth") == (0, "neutral")
+        assert native.decode_ps4_report(bt_report(11, hid_present=False, size=size), "bluetooth") is None
+        assert native.decode_ps4_report(bt_report(11, disconnected=True, size=size), "bluetooth") is None
+        for report_id in (0x01, 0x10, 0x15):
+            assert native.decode_ps4_report(bt_report(11, report_id=report_id, size=size), "bluetooth") is None
+        assert native.decode_ps4_report(bt_report(11, size=size), "usb") is None
+    for size in (64, 77, 79, 80, 546, 548):
+        assert native.decode_ps4_report(bt_report(11, size=size), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11)[:64], "bluetooth") is None
-    assert native.decode_ps4_report(bt_report(11, size=native.BT_MAX_REPORT_SIZE + 1), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11), "usb") is None
 
 
@@ -446,6 +455,7 @@ def test_native_poll_supports_bluetooth_78_byte_reports_and_serial_verification(
         assert size >= 78
         if not pending:
             return 0
+        assert size >= len(pending[0])
         report = pending.pop(0)
         data[:len(report)] = report
         return len(report)
@@ -479,6 +489,16 @@ def test_native_poll_supports_bluetooth_78_byte_reports_and_serial_verification(
         assert result[0].transport == "bluetooth"
         assert result[0].complete is True
         assert result[0].reports == (full_78,)
+
+        # Windows BTHHID delivers zero-padded 547-byte reports: the buffer must hold them untruncated.
+        padded = bt_report(13, tick=322, size=native.BT_HID_REPORT_SIZE)
+        pending.append(padded)
+        padded_result = poll()
+        assert padded_result[0].complete is True
+        assert padded_result[0].reports == (padded,)
+        assert len(padded_result[0].reports[0]) == 547
+        assert native.decode_ps4_report(padded_result[0].reports[0], "bluetooth") == (322, "left")
+        assert all(call.args[2] == 548 for call in sdl.SDL_hid_read_timeout.call_args_list)
 
 
 def test_diagnose_windows_controllers_reports_rejection_reasons_and_decoded_reports(monkeypatch) -> None:
@@ -541,3 +561,28 @@ def test_diagnose_windows_controllers_reports_rejection_reasons_and_decoded_repo
     assert bt_ok[0]["transport"] == "bluetooth"
     assert bt_ok[0]["rejection_reason"] is None
     assert bt_ok[0]["last_report"] == (77, "right")
+    assert bt_ok[0]["last_report_length"] == 78
+
+    padded = bt_report(tick=78, size=native.BT_HID_REPORT_SIZE)
+    reads[:] = [padded, b""]
+    bt_padded = native.diagnose_windows_controllers(allow_bluetooth=True)
+    assert bt_padded[0]["rejection_reason"] is None
+    assert bt_padded[0]["last_report"] == (78, "neutral")
+    assert bt_padded[0]["last_report_length"] == 547
+
+    # Reports that arrive but cannot be decoded must not look healthy.
+    undecodable = bt_report(tick=79, size=79)
+    reads[:] = [undecodable, b""]
+    bt_bad = native.diagnose_windows_controllers(allow_bluetooth=True)
+    assert bt_bad[0]["last_report"] is None
+    assert bt_bad[0]["rejection_reason"] == "report_decode_failed"
+    assert bt_bad[0]["last_report_length"] == 79
+    assert bt_bad[0]["last_report_id"] == "0x11"
+
+
+def test_print_diagnostics_explains_report_decode_failures(monkeypatch, capsys) -> None:
+    entry = {"rejection_reason": "report_decode_failed", "last_report_length": 79, "last_report_id": "0x11"}
+    monkeypatch.setattr(native, "diagnose_windows_controllers", lambda **_: [entry])
+    native._print_diagnostics()
+    out = capsys.readouterr().out
+    assert "report_decode_failed" in out and "78/547" in out
