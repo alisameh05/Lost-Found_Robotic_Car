@@ -735,6 +735,8 @@ def test_http_camera_clock_port_and_synchronize_lifecycle() -> None:
     ("server_error", False),
     ("bad_content_type", True),
     ("malformed_json", True),
+    ("duplicate_json_key", True),
+    ("nonfinite_json", True),
     ("extra_json_field", True),
 ])
 def test_http_camera_clock_exchange_rejects_invalid_and_clears_estimate(
@@ -786,6 +788,15 @@ def test_http_camera_clock_exchange_rejects_invalid_and_clears_estimate(
                 ctype = "text/plain" if cur == "bad_content_type" else "application/json"
                 if cur == "malformed_json":
                     body = b"{not json"
+                elif cur == "duplicate_json_key":
+                    body = (
+                        f'{{"boot_id":"{boot}","boot_id":"{boot}",'
+                        f'"camera_rx_us":{rx_us},"camera_tx_us":{tx_us}}}'
+                    ).encode("utf-8")
+                elif cur == "nonfinite_json":
+                    body = (
+                        f'{{"boot_id":"{boot}","camera_rx_us":NaN,"camera_tx_us":{tx_us}}}'
+                    ).encode("utf-8")
                 else:
                     payload: dict[str, object] = {
                         "boot_id": boot,

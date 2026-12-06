@@ -134,7 +134,7 @@ type DecodedFrame = { width: number; height: number; close(): void };
 type Queued = { frame: Frame; expires: number };
 
 export function openFrameDisplay<Image extends DecodedFrame>({
-  profile, source, serverTime, monotonic, decode, present, changed, epochChanged, timingLost, expired,
+  profile, source, serverTime, monotonic, decode, present, changed, epochChanged, timingLost, expired, frameReceived,
 }: {
   profile: FrontendProfile;
   source: Source;
@@ -146,6 +146,7 @@ export function openFrameDisplay<Image extends DecodedFrame>({
   epochChanged(): void;
   timingLost?(): void;
   expired?(): void;
+  frameReceived?(metadata: FrameMetadata, expires: number): void;
 }) {
   let lifetime = 0;
   let latest: FrameMetadata | undefined;
@@ -223,6 +224,7 @@ export function openFrameDisplay<Image extends DecodedFrame>({
       }
       const expires = received + budget - metadata.capture_age_bound_ms - elapsed;
       if (expires <= monotonic()) return;
+      frameReceived?.(metadata, expires);
       waiting = { frame, expires };
       void drain();
     },

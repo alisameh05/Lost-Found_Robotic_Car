@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from secrets import token_hex, token_urlsafe
 from urllib.parse import urlsplit
 
-from .camera_link import HEX_ID, CameraFault, ClockEstimate, drift_us
+from .camera_link import HEX_ID, CameraFault, ClockEstimate, drift_us, unsigned
+from .http import HttpError, json_fields, reject_nonfinite
 from .registration_input import SAFE_INTEGER
 from .simulation import Capture, QualificationProfile, validate_jpeg_header
 
@@ -185,21 +186,12 @@ def _parse_content_length(raw: str, max_bytes: int) -> int:
 
 
 def _parse_unsigned(raw: str | None, *, minimum: int = 0, maximum: int = SAFE_INTEGER, label: str = "integer") -> int:
-    if raw is None or not CONTENT_LENGTH_RE.fullmatch(raw):
+    if raw is None:
         raise HttpCameraFault(f"Invalid camera {label}", incompatible=True)
-    value = int(raw)
-    if not minimum <= value <= maximum:
-        raise HttpCameraFault(f"Out-of-range camera {label}", incompatible=True)
-    return value
-
-
-def _strict_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj: dict[str, object] = {}
-    for key, value in pairs:
-        if key in obj:
-            raise ValueError(f"Duplicate JSON key: {key}")
-        obj[key] = value
-    return obj
+    try:
+        return unsigned(raw, minimum=minimum, maximum=maximum)
+    except CameraFault as exc:
+        raise HttpCameraFault(f"Invalid camera {label}", incompatible=True) from exc
 
 
 def _parse_clock_json(raw: bytes) -> dict[str, object]:
@@ -207,10 +199,10 @@ def _parse_clock_json(raw: bytes) -> dict[str, object]:
         text = raw.decode("utf-8", errors="strict")
         parsed = json.loads(
             text,
-            object_pairs_hook=_strict_object_pairs,
-            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("Nonfinite JSON")),
+            object_pairs_hook=json_fields,
+            parse_constant=reject_nonfinite,
         )
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, HttpError) as exc:
         raise HttpCameraFault("Malformed JSON in camera /clock response", incompatible=True) from exc
     if not isinstance(parsed, dict):
         raise HttpCameraFault("Camera /clock response must be a JSON object", incompatible=True)
@@ -321,7 +313,8 @@ class Esp32HttpCameraLink:
         if now >= self.clock_deadline - self.profile.bound("camera_sync_interval_ms") / 2000:
             return True
         estimate = self._estimate
-        assert estimate is not None
+        if estimate is None:
+            return True
         elapsed_us = max(0, math.ceil(now * 1_000_000) - estimate.received_us)
         projected = (estimate.offset_high_us - estimate.offset_low_us) + 2 * drift_us(elapsed_us + 100_000)
         return projected >= self.profile.bound("clock_uncertainty_limit_us")

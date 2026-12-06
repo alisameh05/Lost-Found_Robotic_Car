@@ -168,6 +168,7 @@ class Webcam:
     def _capture(self) -> None:
         last_error: str | None = None
         while not self._stop.is_set():
+            reopen_delay = False
             try:
                 with self._camera() as read:
                     last_error = None
@@ -200,7 +201,12 @@ class Webcam:
                                 slow_streak, MAX_CONSECUTIVE_SLOW_FRAMES,
                             )
                             if slow_streak >= MAX_CONSECUTIVE_SLOW_FRAMES:
+                                LOGGER.warning(
+                                    "Webcam capture stalled (%d consecutive slow frames); retrying in %.2fs",
+                                    slow_streak, RETRY_SECONDS,
+                                )
                                 self._clear_capture()
+                                reopen_delay = True
                                 break
                             continue
                         slow_streak = 0
@@ -214,6 +220,8 @@ class Webcam:
                 log("Webcam capture unavailable (%s); retrying in %.2fs", detail, RETRY_SECONDS)
                 last_error = detail
                 self._clear_capture()
+                reopen_delay = True
+            if reopen_delay:
                 self._stop.wait(RETRY_SECONDS)
 
     def _clear_capture(self) -> None:

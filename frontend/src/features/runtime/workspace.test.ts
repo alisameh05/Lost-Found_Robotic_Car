@@ -606,3 +606,74 @@ test("draws advisory AI overlay in frame pixel coordinates, tracks rolling rates
     h.workspace.dispose();
   }
 });
+
+test("expires aiObservation against the referenced frame display_deadline_ms even as newer frames keep arriving", async () => {
+  const h = await setupHarness();
+  try {
+    const { liveHost } = await enterLiveSearch(h);
+    const robotCanvas = liveHost.querySelector("canvas")!;
+    const robotCtx = h.contexts.get(robotCanvas)!;
+
+    // Frame 3 received at t=100 (capture_age_bound_ms=10, display_deadline_ms=600 -> deadline at t=690).
+    await h.advance(100);
+    h.pushFrame(3);
+    await h.advance(0);
+
+    // Frame 4 (t=200) and Frame 5 (t=400) carry an observation pointing back to Frame 3.
+    await h.advance(100);
+    const staleObs = {
+      frame_id: "robot-frame-3",
+      capture_sequence: 3,
+      box: { x: 4, y: 6, width: 12, height: 10 },
+      confidence: 0.88,
+      state: "candidate" as const,
+    };
+    h.pushFrame(4, staleObs);
+    await h.advance(0);
+    expect(h.view.aiObservation).toEqual(staleObs);
+    expect(robotCtx.strokeRect).toHaveBeenLastCalledWith(4, 6, 12, 10);
+
+    await h.advance(200); // t=400
+    h.pushFrame(5, staleObs); // Frame 5 deadline is t=990, still fresh long after t=690.
+    await h.advance(0);
+    expect(h.view.previewLive).toBe(true);
+    expect(h.view.aiObservation).toEqual(staleObs);
+
+    // Advance just before Frame 3's deadline (t=689): observation remains active.
+    await h.advance(289);
+    expect(h.view.aiObservation).toEqual(staleObs);
+
+    // Cross Frame 3's display_deadline_ms (t=690): overlay clears even though Frame 5 is still live.
+    const drawCallsBeforeExpiry = robotCtx.drawImage.mock.calls.length;
+    await h.advance(1);
+    expect(h.view.previewLive).toBe(true);
+    expect(h.view.aiObservation).toBeNull();
+    expect(h.view.aiInferenceRate).toBeNull();
+    expect(robotCtx.drawImage.mock.calls.length).toBeGreaterThan(drawCallsBeforeExpiry);
+
+    // Subsequent newer frame still carrying the expired observation keeps aiObservation cleared.
+    const strokeCallsBeforeStaleRepeat = robotCtx.strokeRect.mock.calls.length;
+    await h.advance(50); // t=740
+    h.pushFrame(6, staleObs);
+    await h.advance(0);
+    expect(h.view.previewLive).toBe(true);
+    expect(h.view.aiObservation).toBeNull();
+    expect(robotCtx.strokeRect.mock.calls.length).toBe(strokeCallsBeforeStaleRepeat);
+
+    // A fresh observation referencing Frame 6 renders normally again.
+    const freshObs = {
+      frame_id: "robot-frame-6",
+      capture_sequence: 6,
+      box: { x: 2, y: 3, width: 10, height: 8 },
+      confidence: 0.91,
+      state: "candidate" as const,
+    };
+    await h.advance(50);
+    h.pushFrame(7, freshObs);
+    await h.advance(0);
+    expect(h.view.aiObservation).toEqual(freshObs);
+    expect(robotCtx.strokeRect).toHaveBeenLastCalledWith(2, 3, 10, 8);
+  } finally {
+    h.workspace.dispose();
+  }
+});

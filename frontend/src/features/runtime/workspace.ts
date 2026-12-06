@@ -1,4 +1,4 @@
-import type { AiObservation, Channel, EventEnvelope, FrameMetadata, FrontendProfile, LeaseAcquire, LeaseRelease, LeaseResponse, Snapshot, StartRequest } from "@/generated/api-v1";
+import type { AiObservation, Channel, EventEnvelope, FrontendProfile, LeaseAcquire, LeaseRelease, LeaseResponse, Snapshot, StartRequest } from "@/generated/api-v1";
 import { localSearchPaths } from "@/lib/config";
 import { conforms } from "@/lib/fixture-contracts";
 import { openFrameDisplay } from "@/lib/frame-display";
@@ -6,6 +6,7 @@ import {
   socketOffer, type ApplicationTransport, type ClientContext, type EventSocket, type ProtectedRequest, type ReadResult,
   type ReadSocket, type SocketOffer,
 } from "@/lib/transport";
+import { createRobotOverlay } from "./robot-overlay";
 import { projectWorkspaceEvent, validSnapshot } from "./workspace-events";
 
 export type WorkspaceView = {
@@ -163,7 +164,6 @@ export function openWorkspace({
   const deviceMode = profile.evidence_kind === "Device";
   robot.setAttribute("aria-label", deviceMode ? "Robot camera view" : integrated ? "Recorded robot camera view"
     : connectedBackend ? "Simulated robot camera view" : "Fixture robot camera view");
-  const cleanRobot = document.createElement("canvas");
   const webcam = document.createElement("canvas");
   webcam.setAttribute("role", "img");
   webcam.setAttribute("aria-label", localGestures || deviceMode
@@ -172,11 +172,6 @@ export function openWorkspace({
     eventsLive: false, previewLive: false, webcamLive: false, controlling: false, usable: false, acquiring: false,
     cameraFps: null, aiInferenceRate: null, aiObservation: null,
   };
-  let hasCleanRobot = false;
-  let overlayDrawn = false;
-  let cameraSamples: Array<{ seq: number; atMs: number }> = [];
-  let aiSamples: number[] = [];
-  let lastAiFrameId: string | undefined;
   let state: Snapshot | undefined;
   let disposed = false;
   let lease: { secret: string; generation: number; session: string | null; sequence: number } | undefined;
@@ -202,88 +197,13 @@ export function openWorkspace({
     return state?.active_session?.state === "Searching" && state?.runtime.effective_session_state === "Searching";
   }
 
-  function drawCleanRobot() {
-    if (!hasCleanRobot) return;
-    const drawing = robot.getContext("2d", { alpha: false });
-    if (!drawing || drawing.isContextLost()) return;
-    drawing.drawImage(cleanRobot, 0, 0);
-  }
-
-  function clearAiOverlay() {
-    if (overlayDrawn) {
-      drawCleanRobot();
-      overlayDrawn = false;
-    }
-    aiSamples = [];
-    lastAiFrameId = undefined;
-    report({ aiObservation: null, aiInferenceRate: null });
-  }
-
-  function drawAiOverlay(drawing: CanvasRenderingContext2D, obs: AiObservation, width: number, height: number) {
-    if (obs.state === "searching" || obs.box === null || obs.confidence === null) {
-      overlayDrawn = false;
-      return;
-    }
-    const { box, confidence } = obs;
-    const suppressed = obs.state === "suppressed";
-    const lineWidth = Math.max(2, Math.round(Math.min(width, height) / 180));
-    const fontSize = Math.max(12, Math.round(Math.min(width, height) / 28));
-    const label = `Advisory · ${Math.round(confidence * 100)}%${suppressed ? " · Suppressed" : ""}`;
-    drawing.save();
-    drawing.lineWidth = lineWidth;
-    drawing.strokeStyle = suppressed ? "#f59e0b" : "#14b8a6";
-    if (suppressed && typeof drawing.setLineDash === "function") drawing.setLineDash([6, 4]);
-    drawing.strokeRect(box.x, box.y, box.width, box.height);
-    if (typeof drawing.setLineDash === "function") drawing.setLineDash([]);
-    drawing.font = `600 ${fontSize}px sans-serif`;
-    drawing.textBaseline = "top";
-    const textWidth = typeof drawing.measureText === "function" ? drawing.measureText(label).width : label.length * fontSize * 0.6;
-    const padX = 6;
-    const padY = 3;
-    const badgeW = Math.min(width, textWidth + padX * 2);
-    const badgeH = fontSize + padY * 2;
-    const badgeX = Math.max(0, Math.min(width - badgeW, box.x));
-    const badgeY = box.y >= badgeH + 2 ? box.y - badgeH - 2 : Math.min(Math.max(0, height - badgeH), box.y + 2);
-    drawing.fillStyle = suppressed ? "rgba(180, 83, 9, 0.92)" : "rgba(15, 118, 110, 0.92)";
-    drawing.fillRect(badgeX, badgeY, badgeW, badgeH);
-    drawing.fillStyle = "#ffffff";
-    drawing.fillText(label, badgeX + padX, badgeY + padY);
-    drawing.restore();
-    overlayDrawn = true;
-  }
-
-  function recordCameraRate(metadata: FrameMetadata) {
-    const atMs = metadata.source_capture_us / 1000;
-    cameraSamples.push({ seq: metadata.capture_seq, atMs });
-    while (cameraSamples.length > 2 && (cameraSamples.length > 20 || atMs - cameraSamples[0].atMs > 2_000)) {
-      cameraSamples.shift();
-    }
-    if (cameraSamples.length < 2) return null;
-    const first = cameraSamples[0];
-    const last = cameraSamples[cameraSamples.length - 1];
-    const deltaMs = last.atMs - first.atMs;
-    if (deltaMs <= 0 || last.seq <= first.seq) return null;
-    return Math.round(((last.seq - first.seq) * 1000 / deltaMs) * 10) / 10;
-  }
-
-  function recordAiRate(obs: AiObservation | null | undefined, nowMs: number) {
-    if (!obs || !isSearchActive()) {
-      aiSamples = [];
-      lastAiFrameId = undefined;
-      return null;
-    }
-    if (obs.frame_id !== lastAiFrameId) {
-      lastAiFrameId = obs.frame_id;
-      aiSamples.push(nowMs);
-      while (aiSamples.length > 2 && (aiSamples.length > 20 || nowMs - aiSamples[0] > 3_000)) {
-        aiSamples.shift();
-      }
-    }
-    if (aiSamples.length < 2) return null;
-    const deltaMs = aiSamples[aiSamples.length - 1] - aiSamples[0];
-    if (deltaMs <= 0) return null;
-    return Math.round(((aiSamples.length - 1) * 1000 / deltaMs) * 10) / 10;
-  }
+  const robotOverlay = createRobotOverlay({
+    canvas: robot,
+    profile,
+    monotonic: () => performance.now(),
+    isSearchActive,
+    report,
+  });
 
   function usable() {
     const bounds = robot.getBoundingClientRect();
@@ -361,7 +281,7 @@ export function openWorkspace({
 
   function applySnapshot(next: Snapshot, event: EventEnvelope) {
     state = next;
-    if (!isSearchActive()) clearAiOverlay();
+    if (!isSearchActive()) robotOverlay.clearOverlay();
     if (retainedRelease && view.retryRelease && releaseObserved(retainedRelease)) {
       retainedRelease = undefined;
       report({ retryRelease: false, releaseNotice: undefined });
@@ -435,6 +355,9 @@ export function openWorkspace({
       profile, source, monotonic: () => performance.now(),
       serverTime: connectedBackend ? () => ticketClock && ticketClock.issued + Math.ceil(performance.now() - ticketClock.requested) : serverTime,
       decode: (jpeg) => createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }), { imageOrientation: "none" }),
+      frameReceived: source === "robot"
+        ? (metadata, expires) => { robotOverlay.recordFrameDeadline(metadata, expires); }
+        : undefined,
       present(image, metadata) {
         if (connectedBackend && !view.eventsLive) return false;
         if (!surface.isConnected || document.visibilityState !== "visible" || !surface.checkVisibility({ visibilityProperty: true })) return false;
@@ -442,24 +365,8 @@ export function openWorkspace({
         if (!drawing || drawing.isContextLost() || !surface.clientWidth || !surface.clientHeight) return false;
         if (surface.width !== image.width) surface.width = image.width;
         if (surface.height !== image.height) surface.height = image.height;
-        if (source === "robot") {
-          if (cleanRobot.width !== image.width) cleanRobot.width = image.width;
-          if (cleanRobot.height !== image.height) cleanRobot.height = image.height;
-          const cleanCtx = cleanRobot.getContext("2d", { alpha: false });
-          if (cleanCtx && !cleanCtx.isContextLost()) {
-            cleanCtx.drawImage(image, 0, 0);
-            hasCleanRobot = true;
-          }
-        }
-        drawing.drawImage(image, 0, 0);
-        if (source === "robot") {
-          const activeObs = isSearchActive() ? (metadata.ai_observation ?? null) : null;
-          if (activeObs) drawAiOverlay(drawing, activeObs, image.width, image.height);
-          else overlayDrawn = false;
-          const cameraFps = recordCameraRate(metadata);
-          const aiInferenceRate = recordAiRate(activeObs, performance.now());
-          report({ cameraFps, aiInferenceRate, aiObservation: activeObs });
-        }
+        if (source === "robot") robotOverlay.presentFrame(drawing, image, metadata);
+        else drawing.drawImage(image, 0, 0);
         if (drawing.isContextLost()) return false;
         if (source === "robot" && (awaitingDraw || rotationPending) && !waitingForWorkspace) {
           awaitingDraw = false;
@@ -468,22 +375,17 @@ export function openWorkspace({
         return true;
       },
       expired() {
-        if (source === "robot") clearAiOverlay();
+        if (source === "robot") robotOverlay.clearOverlay();
       },
       changed(live) {
         if (live) connection.healthy();
         if (source === "webcam") { report({ webcamLive: live }); return; }
-        if (!live) clearAiOverlay();
+        if (!live) robotOverlay.clearOverlay();
         if (!live && !waitingForWorkspace && !awaitingDraw) reportIneligible("Control was released when the robot preview stopped updating.", false);
         report({ previewLive: live });
       },
       epochChanged() {
-        if (source === "robot") {
-          cameraSamples = [];
-          hasCleanRobot = false;
-          clearAiOverlay();
-          report({ cameraFps: null });
-        }
+        if (source === "robot") robotOverlay.resetStream(false);
         connection.reconnect();
       },
       timingLost: connectedBackend ? (): void => { connection.reconnect(); } : undefined,
@@ -502,17 +404,14 @@ export function openWorkspace({
       reset() {
         connection.reconnect();
         display.reset();
-        if (source === "robot") {
-          cameraSamples = [];
-          hasCleanRobot = false;
-          overlayDrawn = false;
-          aiSamples = [];
-          lastAiFrameId = undefined;
-          report({ cameraFps: null, aiInferenceRate: null, aiObservation: null });
-        }
-        surface.getContext("2d")?.clearRect(0, 0, surface.width, surface.height);
+        if (source === "robot") robotOverlay.resetStream(true);
+        else surface.getContext("2d")?.clearRect(0, 0, surface.width, surface.height);
       },
-      dispose() { connection.dispose(); display.reset(); },
+      dispose() {
+        connection.dispose();
+        display.reset();
+        if (source === "robot") robotOverlay.resetStream(false);
+      },
     };
   }
 

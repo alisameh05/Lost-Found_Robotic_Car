@@ -516,6 +516,59 @@ def test_single_slow_midstream_frame_preserves_epoch_while_sustained_stalls_rota
         adapter.close()
 
 
+def test_slow_streak_reopen_waits_for_retry_seconds_and_wakes_on_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition is not None
+    monkeypatch.setattr("backend.app.webcam.RETRY_SECONDS", 0.2)
+    now = 1.0
+    read_queue: Queue[tuple[float, object]] = Queue()
+    open_count = 0
+    released = Event()
+    reopened = Event()
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        nonlocal open_count
+        open_count += 1
+        if open_count == 2:
+            reopened.set()
+
+        def read() -> object:
+            nonlocal now
+            delta, payload = read_queue.get(timeout=1.0)
+            now += delta
+            return payload
+
+        try:
+            yield read
+        finally:
+            if open_count == 1:
+                released.set()
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        yield lambda _bgr: Pose("No hand detected")
+
+    adapter = Webcam(composition.profile, camera, recognizer, lambda _b, _l, _lim: b"jpg", lambda: now)
+    adapter.start()
+    try:
+        read_queue.put((0.03, object()))
+        deadline = monotonic() + 1.0
+        while not adapter.recognition_ready() and monotonic() < deadline:
+            sleep(0.005)
+        for _ in range(MAX_CONSECUTIVE_SLOW_FRAMES):
+            read_queue.put((0.30, object()))
+        assert released.wait(1.0)
+        assert not reopened.wait(0.08)
+        assert open_count == 1
+        read_queue.put((0.03, object()))
+        assert reopened.wait(1.0)
+        assert open_count == 2
+    finally:
+        read_queue.put((0.01, object()))
+        adapter.close()
+
+
 def test_open_windows_camera_sets_buffersize_and_retries_transient_empty_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

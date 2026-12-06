@@ -1523,6 +1523,27 @@ class Realtime:
             },
         )
 
+    def _record_inference_observation(
+        self,
+        scope: InputScope,
+        frame: Frame,
+        observation: CandidateObservation | bool,
+        now: float,
+    ) -> None:
+        if isinstance(observation, CandidateObservation):
+            if self._reject_latched:
+                self._record_ai_observation(scope, frame, observation, "suppressed")
+            elif self._accept_candidate(scope, frame, observation, now):
+                self._record_ai_observation(scope, frame, observation, "candidate")
+            elif scope == self._motion_scope():
+                self._record_ai_observation(scope, frame, None, "searching")
+            return
+        if observation:
+            if scope == self._motion_scope():
+                self._record_ai_observation(scope, frame, None, "searching")
+            return
+        self._ai_observation = None
+
     def _current_ai_observation(
         self, frame: Frame, now: float, profile: QualificationProfile,
     ) -> dict[str, object] | None:
@@ -1554,17 +1575,7 @@ class Realtime:
                 if scope == self._motion_scope() and started + limit > now:
                     self._inference_until = started + limit if available else 0
                     if scope:
-                        if isinstance(available, CandidateObservation):
-                            if self._reject_latched:
-                                self._record_ai_observation(scope, frame, available, "suppressed")
-                            elif self._accept_candidate(scope, frame, available, now):
-                                self._record_ai_observation(scope, frame, available, "candidate")
-                            else:
-                                self._record_ai_observation(scope, frame, None, "searching")
-                        elif available:
-                            self._record_ai_observation(scope, frame, None, "searching")
-                        else:
-                            self._ai_observation = None
+                        self._record_inference_observation(scope, frame, available, now)
             await asyncio.sleep(CAPTURE_INTERVAL)
 
     def configure_local_vision(self, assets: Path | None, settings: Path,
@@ -1742,19 +1753,15 @@ class Realtime:
                             and (latest.capture.stream_epoch, latest.capture.clock_epoch)
                             == (capture.stream_epoch, capture.clock_epoch)):
                         self._set_vision_status(None)
+                        observation: CandidateObservation | bool = True
                         if matched:
                             (x, y, right, bottom), confidence = matched
-                            result = CandidateObservation(scope, frame.id, capture.stream_epoch, capture.clock_epoch,
-                                                          capture.sequence, (x, y, right - x, bottom - y),
-                                                          confidence=confidence)
-                            if self._reject_latched:
-                                self._record_ai_observation(scope, frame, result, "suppressed")
-                            elif self._accept_candidate(scope, frame, result, now):
-                                self._record_ai_observation(scope, frame, result, "candidate")
-                            elif scope == self._motion_scope():
-                                self._record_ai_observation(scope, frame, None, "searching")
-                        elif scope == self._motion_scope():
-                            self._record_ai_observation(scope, frame, None, "searching")
+                            observation = CandidateObservation(
+                                scope, frame.id, capture.stream_epoch, capture.clock_epoch,
+                                capture.sequence, (x, y, right - x, bottom - y),
+                                confidence=confidence,
+                            )
+                        self._record_inference_observation(scope, frame, observation, now)
             await asyncio.sleep(0.015)
 
     def _accept_candidate(self, scope: InputScope, frame: Frame, result: CandidateObservation, now: float) -> bool:
