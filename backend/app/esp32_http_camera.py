@@ -10,9 +10,7 @@ from dataclasses import dataclass
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
 
-from PIL import Image
-
-from .simulation import Capture, QualificationProfile, read_sample
+from .simulation import Capture, QualificationProfile, validate_jpeg_header
 
 MAX_HEADER_BYTES = 4096
 CAPTURE_PACE_SECONDS = 0.05
@@ -525,8 +523,8 @@ class Esp32HttpCameraLink:
             raise HttpCameraFault("Camera JPEG size is invalid")
 
         try:
-            sample = await asyncio.to_thread(read_sample, jpeg, self.profile)
-        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            sample = validate_jpeg_header(jpeg, self.profile)
+        except ValueError as exc:
             await self.reset()
             raise HttpCameraFault("Camera returned an invalid or oversized JPEG") from exc
 

@@ -5,12 +5,13 @@ from time import monotonic
 import pytest
 from PIL import Image
 
+from backend.app import simulation
 from backend.app.esp32_http_camera import (
     Esp32HttpCameraLink,
     HttpCameraFault,
     parse_robot_camera_url,
 )
-from backend.app.simulation import BLE_TERMINAL_CAMERA_PROFILE_NAME, load_simulation
+from backend.app.simulation import BLE_TERMINAL_CAMERA_PROFILE_NAME, load_simulation, validate_jpeg_header
 
 
 def jpeg_bytes(size: tuple[int, int] = (320, 240), color: str = "navy") -> bytes:
@@ -371,3 +372,143 @@ def test_http_camera_rejects_mdns_resolving_to_non_private_ipv4(monkeypatch: pyt
         assert wrote_bytes is False
 
     asyncio.run(exercise())
+
+
+def test_http_camera_admits_vga_640x480_without_full_jpeg_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert sim is not None
+    vga_jpeg = jpeg_bytes((640, 480), color="teal")
+
+    def forbid_decode(*_args, **_kwargs):
+        raise AssertionError("Full Pillow JPEG decode should not be called during admission")
+
+    monkeypatch.setattr(Image, "open", forbid_decode)
+    monkeypatch.setattr(simulation, "read_sample", forbid_decode)
+
+    async def exercise() -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            req = await reader.readuntil(b"\r\n\r\n")
+            if req.startswith(b"GET /capture "):
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {len(vga_jpeg)}\r\n\r\n".encode("ascii")
+                    + vga_jpeg
+                )
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n"
+                    b"--frame\r\nContent-Type: image/jpeg\r\n"
+                    + f"Content-Length: {len(vga_jpeg)}\r\n\r\n".encode("ascii")
+                    + vga_jpeg
+                    + b"\r\n--frame--\r\n"
+                )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            capture_link = Esp32HttpCameraLink(
+                sim.profile,
+                parse_robot_camera_url(f"http://127.0.0.1:{port}/capture"),
+                monotonic,
+                lambda: 1_800_000_000_000,
+            )
+            stream_link = Esp32HttpCameraLink(
+                sim.profile,
+                parse_robot_camera_url(f"http://127.0.0.1:{port}/stream"),
+                monotonic,
+                lambda: 1_800_000_000_000,
+            )
+            try:
+                cap = await capture_link.capture()
+                streamed = await stream_link.capture()
+                assert (cap.width, cap.height) == (640, 480)
+                assert cap.jpeg == vga_jpeg
+                assert (streamed.width, streamed.height) == (640, 480)
+                assert streamed.jpeg == vga_jpeg
+            finally:
+                await capture_link.close()
+                await stream_link.close()
+
+    asyncio.run(exercise())
+
+
+def test_http_camera_rejects_oversized_and_out_of_bounds_vga_frames() -> None:
+    sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert sim is not None
+    # Exceeds profile max_frame_bytes - max_header_bytes - 4
+    oversized_payload = jpeg_bytes((640, 480), color="white") + (b"\x00" * sim.profile.bound("max_frame_bytes"))
+    # Exceeds profile max_frame_width (640) / max_frame_height (480)
+    oversized_dims = jpeg_bytes((800, 600), color="purple")
+    # Malformed SOF missing before SOS
+    malformed_no_sof = b"\xff\xd8\xff\xda\x00\x04\x01\x00\xaa\xff\xd9"
+
+    for payload in (oversized_payload, oversized_dims, malformed_no_sof):
+        async def exercise(frame_bytes: bytes = payload) -> None:
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(
+                    f"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame_bytes)}\r\n\r\n".encode("ascii")
+                    + frame_bytes
+                )
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            async with server:
+                port = server.sockets[0].getsockname()[1]
+                link = Esp32HttpCameraLink(
+                    sim.profile,
+                    parse_robot_camera_url(f"http://127.0.0.1:{port}/capture"),
+                    monotonic,
+                    lambda: 1_800_000_000_000,
+                )
+                try:
+                    with pytest.raises(HttpCameraFault):
+                        await link.capture()
+                finally:
+                    await link.close()
+
+        asyncio.run(exercise())
+
+
+def test_validate_jpeg_header_checks_bounds_markers_sof_and_expected() -> None:
+    sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert sim is not None
+    profile = sim.profile
+    vga = jpeg_bytes((640, 480), color="orange")
+
+    sample = validate_jpeg_header(vga, profile, expected=(640, 480))
+    assert (sample.width, sample.height) == (640, 480)
+    assert sample.jpeg == vga
+
+    # Progressive SOF2 (0xC2) JPEG is also accepted
+    with Image.new("RGB", (640, 480), "blue") as img, BytesIO() as out:
+        img.save(out, format="JPEG", progressive=True)
+        progressive_vga = out.getvalue()
+    assert (validate_jpeg_header(progressive_vga, profile, expected=(640, 480)).width) == 640
+
+    # Dimension mismatch against expected
+    with pytest.raises(ValueError):
+        validate_jpeg_header(vga, profile, expected=(320, 240))
+
+    # Too short, bad SOI/EOI, missing SOF, duplicate SOF, truncated SOF, missing SOS, oversized
+    sof0_640x480 = b"\xff\xc0\x00\x0b\x08\x01\xe0\x02\x80\x01\x01\x11\x00"
+    sos = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+    invalid_cases = [
+        b"\xff\xd8\xff\xd9",  # len < 10
+        b"\x00\xd8" + sof0_640x480 + sos + b"\xaa\xff\xd9",  # bad SOI
+        b"\xff\xd8" + sof0_640x480 + sos + b"\xaa\xff\x00",  # bad EOI
+        b"\xff\xd8" + sos + b"\xaa\xff\xd9",  # missing SOF
+        b"\xff\xd8" + sof0_640x480 + sof0_640x480 + sos + b"\xaa\xff\xd9",  # duplicate SOF
+        b"\xff\xd8\xff\xc0\x00\x06\x08\x01\xe0\x02" + sos + b"\xaa\xff\xd9",  # truncated SOF (<8)
+        b"\xff\xd8" + sof0_640x480 + b"\xff\xd9",  # missing SOS
+        b"\xff\xd8" + sof0_640x480 + sos + b"\xff\xd9",  # empty scan after SOS
+        b"\xff\xd8" + b"\xff\xfe\x00" + bytes([255]) + b"\xff\xd9",  # segment exceeds frame
+        b"\xff\xd8" + sof0_640x480 + sos + (b"\x00" * profile.bound("max_frame_bytes")) + b"\xff\xd9",  # too large
+    ]
+    for bad in invalid_cases:
+        with pytest.raises(ValueError):
+            validate_jpeg_header(bad, profile)
