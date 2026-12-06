@@ -306,7 +306,22 @@ function Workspace({ sessionId, snapshot }: { sessionId: string; snapshot: Snaps
             <header><h2 id="robot-title"><Video aria-hidden="true" />Robot camera</h2>
               <StatusBadge tone={robotLive ? "success" : "warning"}>{robotLive ? (deviceMode || bleTerminalCamera ? "Live" : "Live sample") : "Not live"}</StatusBadge></header>
             <div ref={robot} className={styles.surface} />
-            <p>{matchingLabel} · {snapshot.pending_candidate ? "Candidate awaiting review" : "No candidate awaiting review"}</p>
+            <div className={styles.telemetry}>
+              <p>{matchingLabel} · {snapshot.pending_candidate ? "Candidate awaiting review" : "No candidate awaiting review"}</p>
+              <p className={styles.rates} aria-label="Live video and AI rates">
+                <span>Camera: {workspace?.cameraFps != null ? `${workspace.cameraFps.toFixed(1)} fps` : "—"}</span>
+                <span>AI rate: {workspace?.aiInferenceRate != null ? `${workspace.aiInferenceRate.toFixed(1)} Hz` : "—"}</span>
+              </p>
+              {searching && workspace?.previewLive && (
+                <p className={styles.advisoryOverlay} role="status" aria-label="Advisory AI overlay">
+                  Advisory AI overlay · {workspace.aiObservation?.state === "suppressed"
+                    ? `Suppressed after reject (${Math.round(workspace.aiObservation.confidence * 100)}%)`
+                    : workspace.aiObservation?.state === "candidate"
+                    ? `Candidate (${Math.round(workspace.aiObservation.confidence * 100)}%)`
+                    : "Searching"}
+                </p>
+              )}
+            </div>
           </Panel>
         </div>
         <Panel className={styles.input} aria-label={gestures ? "Gesture feedback" : "Controller feedback"}>

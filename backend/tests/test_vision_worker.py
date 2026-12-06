@@ -59,7 +59,7 @@ def test_original_pixel_box_selection_clips_edges_and_orders_ties() -> None:
         [-0.25, 2.5, 150, 80, 0.81, 0],
         [1, 1, 30, 30, 0.99, 1],
     ]
-    assert select_box(rows, 120, 70) == (0.0, 2.5, 120.0, 70.0)
+    assert select_box(rows, 120, 70) == ((0.0, 2.5, 120.0, 70.0), 0.81)
 
 
 def replay_worker(
@@ -68,7 +68,7 @@ def replay_worker(
     with pipe:
         send(pipe, {"kind": "ready", "boot": boot, "worker": worker})
         request = receive(pipe)
-        response = {**request, "box": None}
+        response = {**request, "box": None, "confidence": None}
         send(pipe, response)
         receive(pipe)
         send(pipe, response)
@@ -148,8 +148,10 @@ def test_pinned_windows_gpu_worker(tmp_path: Path) -> None:
             elapsed_ms = (time.perf_counter() - started) * 1000
             print(f"frame={sequence} box={result} worker_roundtrip_ms={elapsed_ms:.2f}")
             if sequence <= 6:
-                assert result is not None and 0 <= result[0] < result[2] <= w
-                assert 0 <= result[1] < result[3] <= h
+                assert result is not None
+                box, confidence = result
+                assert 0 <= box[0] < box[2] <= w and 0 <= box[1] < box[3] <= h
+                assert 0.0 <= confidence <= 1.0
             else:
                 assert result is None
         first_fields = fields
@@ -169,3 +171,72 @@ def test_pinned_windows_gpu_worker(tmp_path: Path) -> None:
         print(f"wallet_box={worker.exchange('frame', fields, image)}")
     assert worker.exitcode == 0
     print(f"worker_startup_ms={startup_ms:.2f} worker_exitcode={worker.exitcode}")
+
+
+def test_ipc_v2_returns_box_and_confidence_and_rejects_invalid_confidence(tmp_path: Path) -> None:
+    from backend.app.vision_worker import VERSION
+    from backend.tests.vision_stub import controlled_worker, publish
+
+    assert VERSION == 2
+    settings = tmp_path / "vision"
+    with VisionProcess("test-boot", None, settings, LIMITS, target=controlled_worker) as worker:
+        worker.initialize()
+        assert worker.exchange("probe") is None
+        fields = {
+            "session": "s1", "generation": 1, "prompt": "p1", "frame": "f1",
+            "stream": "stream-1", "clock": "clock-1", "sequence": 1, "source_us": 100,
+            "width": 64, "height": 48, "size": 3,
+        }
+        assert worker.exchange("frame", fields, b"abc") is None
+        publish(settings / "candidate.json", json.dumps({"box": [2.0, 4.0, 20.0, 30.0], "confidence": 0.75}))
+        assert worker.exchange("frame", {**fields, "frame": "f2", "sequence": 2, "source_us": 200}, b"abc") == (
+            (2.0, 4.0, 20.0, 30.0), 0.75,
+        )
+
+
+def patched_worker(
+    pipe: LocalPipe, boot: str, worker: str, assets: Path | None, settings: Path, limits: FrameLimits,
+) -> None:
+    patch = json.loads((settings / "patch.json").read_text(encoding="utf-8"))
+    with pipe:
+        send(pipe, {"kind": "ready", "boot": boot, "worker": worker})
+        request = receive(pipe)
+        if "size" in request:
+            pipe.recv_bytes(int(request["size"]))
+        response: dict[str, object] = {**request, "box": None, "confidence": None, **patch}
+        if patch.get("confidence") == "omit":
+            response.pop("confidence")
+        send(pipe, response)
+
+
+@pytest.mark.parametrize("reply_patch", [
+    {"confidence": "omit"},
+    {"box": [2.0, 4.0, 10.0, 12.0], "confidence": None},
+    {"box": None, "confidence": 0.5},
+    {"box": [2.0, 4.0, 10.0, 12.0], "confidence": 1.2},
+    {"box": [2.0, 4.0, 10.0, 12.0], "confidence": -0.01},
+    {"box": [2.0, 4.0, 10.0, 12.0], "confidence": True},
+])
+def test_ipc_v2_rejects_malformed_confidence_replies(tmp_path: Path, reply_patch: dict[str, object]) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    (tmp_path / "patch.json").write_text(json.dumps(reply_patch), encoding="utf-8")
+    with VisionProcess("test-boot", None, tmp_path, LIMITS, target=patched_worker) as worker:
+        worker.initialize()
+        fields = {
+            "session": "s1", "generation": 1, "prompt": "p1", "frame": "f1",
+            "stream": "stream-1", "clock": "clock-1", "sequence": 1, "source_us": 100,
+            "width": 64, "height": 48, "size": 3,
+        }
+        with pytest.raises(WorkerFault) as exc:
+            worker.exchange("frame", fields, b"abc")
+        assert exc.value.cause == "PROTOCOL_UNSUPPORTED"
+
+
+def test_ipc_v2_rejects_non_null_confidence_on_probe(tmp_path: Path) -> None:
+    tmp_path.mkdir(exist_ok=True)
+    (tmp_path / "patch.json").write_text(json.dumps({"box": None, "confidence": 0.5}), encoding="utf-8")
+    with VisionProcess("test-boot", None, tmp_path, LIMITS, target=patched_worker) as worker:
+        worker.initialize()
+        with pytest.raises(WorkerFault) as exc:
+            worker.exchange("probe")
+        assert exc.value.cause == "PROTOCOL_UNSUPPORTED"

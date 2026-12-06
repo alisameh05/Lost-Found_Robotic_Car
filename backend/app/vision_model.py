@@ -55,16 +55,19 @@ def load_pixels(header: dict[str, object], data: bytes, format_name: str, *, ref
         return image.convert("RGB")
 
 
-def select_box(rows: list[list[float]], width: int, height: int) -> Box | None:
-    ranked: list[tuple[float, Box]] = []
+def select_box(rows: list[list[float]], width: int, height: int) -> tuple[Box, float] | None:
+    ranked: list[tuple[float, Box, float]] = []
     for left, top, right, bottom, score, label in rows:
         if (label != 0 or not all(map(math.isfinite, (left, top, right, bottom, score)))
                 or not CONFIDENCE <= score <= 1):
             continue
         box = (max(0.0, left), max(0.0, top), min(float(width), right), min(float(height), bottom))
         if box[0] < box[2] and box[1] < box[3]:
-            ranked.append((-score, box))
-    return min(ranked)[1] if ranked else None
+            ranked.append((-score, box, float(score)))
+    if not ranked:
+        return None
+    _, best_box, best_score = min(ranked)
+    return best_box, best_score
 
 
 class LocalModel:
@@ -152,7 +155,7 @@ class LocalModel:
         self._prompt = None
         self._encoded = False
 
-    def infer(self, header: dict[str, object], data: bytes) -> Box | None:
+    def infer(self, header: dict[str, object], data: bytes) -> tuple[Box, float] | None:
         if self._prompt != (header["session"], header["prompt"]) or self._reference is None:
             raise WorkerFault("Frame requested an unprepared visual prompt", "PROTOCOL_UNSUPPORTED")
         with load_pixels(header, data, "JPEG") as image:

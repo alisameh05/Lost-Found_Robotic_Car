@@ -1,4 +1,4 @@
-// Generated from backend/contracts/v1 (SHA-256 ae17c0f7ffd94cca96f12982249dd8c58a3f575f022aa70be40f86954f7d59d9). Do not edit.
+// Generated from backend/contracts/v1 (SHA-256 73a5b737a77b94e5c30060594e339fd9fc40e3b878aad92f0ae4c3bf3ba1ad5d). Do not edit.
 
 /**
  * This interface was referenced by `HttpResponses`'s JSON-Schema
@@ -538,6 +538,32 @@ export type SessionAction =
     };
 /**
  * This interface was referenced by `HttpResponses`'s JSON-Schema
+ * via the `definition` "AiObservation".
+ */
+export type AiObservation =
+  | {
+      frame_id: Id;
+      capture_sequence: Counter;
+      box: null;
+      confidence: null;
+      state: "searching";
+    }
+  | {
+      frame_id: Id;
+      capture_sequence: Counter;
+      box: Rect;
+      confidence: number;
+      state: "candidate";
+    }
+  | {
+      frame_id: Id;
+      capture_sequence: Counter;
+      box: Rect;
+      confidence: number;
+      state: "suppressed";
+    };
+/**
+ * This interface was referenced by `HttpResponses`'s JSON-Schema
  * via the `definition` "EventEnvelope".
  */
 export type EventEnvelope =
@@ -1070,6 +1096,7 @@ export interface FrameMetadata {
   capture_age_bound_ms: number;
   source_capture_us: number;
   source_clock_epoch: Id;
+  ai_observation?: AiObservation | null;
 }
 /**
  * This interface was referenced by `HttpResponses`'s JSON-Schema
