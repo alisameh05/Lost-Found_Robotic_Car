@@ -636,8 +636,9 @@ class Realtime:
                             lease.display_deadline, lease.heartbeat_deadline, self._input_deadlines.get(selected, now),
                             now + (profile.bound("capture_age_limit_ms") - robot.age(now)) / 1000,
                         )
-                        if self._camera:
-                            until = min(until, self._camera.clock_deadline)
+                        for camera_link in (self._camera, self._http_camera):
+                            if camera_link:
+                                until = min(until, camera_link.clock_deadline)
                     failed = self._motion.tick(scope, now, self.monotonic, until)
                 if failed:
                     self._revoke(failed)
@@ -799,7 +800,8 @@ class Realtime:
         if name == "RobotVideo":
             frame = self._frames.get("robot")
             live = ("robot" in self._live_sources and frame and frame.age(now) < self.profile.bound("capture_age_limit_ms")
-                    and (self._camera is None or now < self._camera.clock_deadline))
+                    and (self._camera is None or now < self._camera.clock_deadline)
+                    and (self._http_camera is None or now < self._http_camera.clock_deadline))
             return None if live else self._camera_cause
         if (name == "Command" and self._motion and
                 (self.failure_for(self.safety_session, "CommandUnavailable") or
@@ -1249,6 +1251,8 @@ class Realtime:
         try:
             while not self._closed:
                 try:
+                    if camera.sync_due() and await camera.synchronize():
+                        self._lose_camera(profile, "CameraEpochChanged")
                     capture = await camera.capture()
                     if not self._admit_robot_capture(capture, profile):
                         raise HttpCameraFault("Camera frame expired before admission or exceeded the video envelope")
@@ -1256,7 +1260,8 @@ class Realtime:
                 except HttpCameraFault as error:
                     LOGGER.debug("HTTP camera acquisition unavailable: %s", error)
                     await camera.reset()
-                    self._lose_camera(profile, "RobotVideoUnavailable", incompatible=error.incompatible)
+                    reason = "CameraEpochChanged" if error.epoch_changed else "RobotVideoUnavailable"
+                    self._lose_camera(profile, reason, incompatible=error.incompatible)
                     backoff = min(0.5, base_retry * (2 ** min(failures, 3)))
                     failures += 1
                     await asyncio.sleep(backoff)

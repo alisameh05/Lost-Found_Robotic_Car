@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import json
 import re
 import socket
 import statistics
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from io import BytesIO
+from secrets import token_hex
 from typing import Any, TypeVar
 
 from PIL import Image
@@ -27,6 +29,8 @@ _INDEX_RES_RE = re.compile(r"Resolution:\s*(\d+x\d+)", re.IGNORECASE)
 _INDEX_QUALITY_RE = re.compile(r"JPEG quality:\s*(\d+)", re.IGNORECASE)
 _INDEX_PSRAM_RE = re.compile(r"PSRAM:\s*(yes|no)", re.IGNORECASE)
 _INDEX_BOOT_ID_RE = re.compile(r"Boot ID:\s*([0-9a-fA-F]{32})", re.IGNORECASE)
+_BOOT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]{0,18})$")
 _T = TypeVar("_T")
 
 
@@ -51,6 +55,11 @@ class EndpointValidationResult:
     stream_frame_min_bytes: int | None = None
     stream_frame_median_bytes: float | None = None
     stream_frame_max_bytes: int | None = None
+    clock_ok: bool = False
+    clock_boot_id: str | None = None
+    clock_rtt_min_us: int | None = None
+    clock_rtt_median_us: float | None = None
+    clock_rtt_max_us: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize validation results for structured JSON reporting."""
@@ -87,11 +96,15 @@ def _http_get_direct(
     *,
     timeout_s: float = 5.0,
     max_body_bytes: int = MAX_JPEG_BYTES + 8192,
+    req_headers: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform a direct, proxy-free, no-redirect HTTP/1.1 GET."""
     conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
-        conn.request("GET", path, headers={"Connection": "close"})
+        headers_to_send = {"Connection": "close"}
+        if req_headers:
+            headers_to_send.update(req_headers)
+        conn.request("GET", path, headers=headers_to_send)
         resp = conn.getresponse()
         headers = {k.lower(): v for k, v in resp.getheaders()}
         if 300 <= resp.status < 400:
@@ -102,6 +115,89 @@ def _http_get_direct(
         return resp.status, headers, body
     finally:
         conn.close()
+
+
+def _parse_frame_clock_headers(
+    headers: Mapping[str, str],
+    *,
+    expected_boot_id: str | None = None,
+) -> tuple[str, int, int]:
+    """Validate X-LAF-Boot-Id, X-LAF-Capture-Seq, and X-LAF-Capture-Us frame headers."""
+    boot_id = headers.get("x-laf-boot-id", "")
+    if not _BOOT_ID_RE.fullmatch(boot_id):
+        raise ValueError(f"Missing or malformed X-LAF-Boot-Id header: {boot_id!r}")
+    if expected_boot_id is not None and boot_id != expected_boot_id:
+        raise ValueError(f"X-LAF-Boot-Id {boot_id} does not match expected {expected_boot_id}")
+    seq_raw = headers.get("x-laf-capture-seq", "")
+    if not _UINT_RE.fullmatch(seq_raw) or int(seq_raw) < 1:
+        raise ValueError(f"Missing or invalid X-LAF-Capture-Seq header: {seq_raw!r}")
+    us_raw = headers.get("x-laf-capture-us", "")
+    if not _UINT_RE.fullmatch(us_raw):
+        raise ValueError(f"Missing or invalid X-LAF-Capture-Us header: {us_raw!r}")
+    return boot_id, int(seq_raw), int(us_raw)
+
+
+def _check_clock_samples(
+    host: str,
+    port: int,
+    *,
+    samples: int = 3,
+    timeout_s: float = 5.0,
+    expected_boot_id: str | None = None,
+) -> tuple[str, list[int]]:
+    """Probe GET /clock multiple times and return (boot_id, measured_rtts_us)."""
+    seen_boot: str | None = expected_boot_id
+    prev_rx = -1
+    prev_tx = -1
+    rtts_us: list[int] = []
+    for _ in range(samples):
+        nonce = token_hex(16)
+        t0 = time.perf_counter()
+        status, headers, body = _http_get_direct(
+            host,
+            port,
+            "/clock",
+            timeout_s=timeout_s,
+            max_body_bytes=4096,
+            req_headers={"X-LAF-Request": nonce},
+        )
+        t1 = time.perf_counter()
+        rtt_us = max(1, round((t1 - t0) * 1_000_000))
+        if status != 200:
+            raise ValueError(f"GET /clock returned HTTP {status}")
+        ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise ValueError(f"GET /clock returned Content-Type {ctype!r}")
+        if headers.get("x-laf-request") != nonce:
+            raise ValueError("GET /clock did not echo matching X-LAF-Request")
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("GET /clock returned invalid JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("GET /clock response must be a JSON object")
+        boot_id = payload.get("boot_id")
+        rx_us = payload.get("camera_rx_us")
+        tx_us = payload.get("camera_tx_us")
+        if not isinstance(boot_id, str) or not _BOOT_ID_RE.fullmatch(boot_id):
+            raise ValueError(f"GET /clock returned invalid boot_id: {boot_id!r}")
+        if type(rx_us) is not int or type(tx_us) is not int or rx_us < 0 or tx_us < rx_us:
+            raise ValueError(f"GET /clock returned invalid timestamps: rx={rx_us!r}, tx={tx_us!r}")
+        if (
+            headers.get("x-laf-boot-id") != boot_id
+            or headers.get("x-laf-clock-rx-us") != str(rx_us)
+            or headers.get("x-laf-clock-tx-us") != str(tx_us)
+        ):
+            raise ValueError("GET /clock headers do not match JSON body")
+        if seen_boot is not None and boot_id != seen_boot:
+            raise ValueError(f"GET /clock boot_id {boot_id} does not match expected {seen_boot}")
+        if rx_us < prev_rx or tx_us < prev_tx:
+            raise ValueError("GET /clock timestamps regressed across probes")
+        seen_boot = boot_id
+        prev_rx, prev_tx = rx_us, tx_us
+        rtts_us.append(rtt_us)
+    assert seen_boot is not None
+    return seen_boot, rtts_us
 
 
 def _extract_boundary(content_type: str) -> bytes:
@@ -221,6 +317,7 @@ def _read_stream_frames(
     timeout_s: float = 10.0,
     max_jpeg_bytes: int = MAX_JPEG_BYTES,
     expected_size: tuple[int, int] | None = EXPECTED_VGA_SIZE,
+    expected_boot_id: str | None = None,
 ) -> tuple[list[tuple[int, int]], list[int], float]:
     """Connect to the MJPEG stream, verify at least min_frames JPEG parts, and measure FPS/sizes."""
     stream_started = time.monotonic()
@@ -228,6 +325,9 @@ def _read_stream_frames(
     verified_dims: list[tuple[int, int]] = []
     frame_sizes: list[int] = []
     frame_times: list[float] = []
+    seen_boot_id = expected_boot_id
+    prev_seq = 0
+    prev_us = -1
     with socket.create_connection((host, port), timeout=timeout_s) as sock:
         sock.settimeout(timeout_s)
         req = (
@@ -274,6 +374,17 @@ def _read_stream_frames(
             part_type = part_headers.get("content-type", "").split(";")[0].strip().lower()
             if part_type != "image/jpeg":
                 raise ValueError(f"Unsupported MJPEG part Content-Type: {part_type!r}")
+            part_boot, part_seq, part_us = _parse_frame_clock_headers(
+                part_headers,
+                expected_boot_id=seen_boot_id,
+            )
+            if part_seq <= prev_seq or part_us <= prev_us:
+                raise ValueError(
+                    f"MJPEG part sequence/timestamp did not strictly increase: "
+                    f"({part_seq}, {part_us}) after ({prev_seq}, {prev_us})"
+                )
+            seen_boot_id = part_boot
+            prev_seq, prev_us = part_seq, part_us
 
             if "content-length" in part_headers:
                 length = int(part_headers["content-length"])
@@ -311,16 +422,18 @@ async def _verify_backend_link_async(stream_url: str, capture_url: str) -> tuple
 
     sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
     assert sim is not None
-    parse_robot_camera_url(capture_url)
+    capture_target = parse_robot_camera_url(capture_url)
     stream_target = parse_robot_camera_url(stream_url)
     link = Esp32HttpCameraLink(
         sim.profile,
         stream_target,
-        time.monotonic,
+        time.perf_counter,
         lambda: int(time.time() * 1000),
         max_jpeg_bytes=MAX_JPEG_BYTES,
+        clock_port=capture_target.port,
     )
     try:
+        await link.synchronize()
         cap = await link.capture()
         return cap.width, cap.height
     finally:
@@ -361,7 +474,7 @@ def validate_camera_endpoints(
     )
     stream_url = f"http://{ip_address}:{stream_port}/stream"
 
-    def check_index() -> bool:
+    def check_index() -> str:
         status, headers, body = _http_get_direct(ip_address, http_port, "/", timeout_s=timeout_s)
         ctype = headers.get("content-type", "").lower()
         html = body.decode("utf-8", errors="replace")
@@ -382,7 +495,8 @@ def validate_camera_endpoints(
             missing_fields.append("JPEG quality")
         if not _INDEX_PSRAM_RE.search(text):
             missing_fields.append("PSRAM")
-        if not _INDEX_BOOT_ID_RE.search(text):
+        boot_match = _INDEX_BOOT_ID_RE.search(text)
+        if not boot_match:
             missing_fields.append("Boot ID")
         if missing_fields:
             raise ValueError(f"GET / HTML preview is missing status fields: {', '.join(missing_fields)}")
@@ -391,7 +505,26 @@ def validate_camera_endpoints(
             expected_res = f"{expected_size[0]}x{expected_size[1]}"
             if res_match.group(1).lower() != expected_res:
                 raise ValueError(f"GET / reported resolution {res_match.group(1)}, expected {expected_res}.")
-        return True
+        assert boot_match is not None
+        return boot_match.group(1).lower()
+
+    index_boot_id = _retry_step("GET /", check_index, errors)
+    index_ok = index_boot_id is not None
+
+    clock_res = _retry_step(
+        "GET /clock",
+        lambda: _check_clock_samples(
+            ip_address,
+            http_port,
+            timeout_s=timeout_s,
+            expected_boot_id=index_boot_id,
+        ),
+        errors,
+    )
+    clock_ok = clock_res is not None
+    clock_boot_id = clock_res[0] if clock_res is not None else None
+    clock_rtts = clock_res[1] if clock_res is not None else []
+    expected_boot_id = clock_boot_id or index_boot_id
 
     def check_capture() -> tuple[int, tuple[int, int]]:
         status, headers, body = _http_get_direct(ip_address, http_port, "/capture", timeout_s=timeout_s)
@@ -402,10 +535,10 @@ def validate_camera_endpoints(
             raise ValueError(f"GET /capture returned Content-Type {ctype!r}")
         if "content-length" not in headers:
             raise ValueError("GET /capture missing Content-Length header.")
+        _parse_frame_clock_headers(headers, expected_boot_id=expected_boot_id)
         dims = decode_and_verify_jpeg(body, max_bytes=MAX_JPEG_BYTES, expected_size=expected_size)
         return len(body), dims
 
-    index_ok = bool(_retry_step("GET /", check_index, errors))
     capture_res = _retry_step("GET /capture", check_capture, errors)
     capture_ok = capture_res is not None
     capture_size = capture_res[0] if capture_res is not None else None
@@ -420,6 +553,7 @@ def validate_camera_endpoints(
             min_frames=stream_sample_frames,
             timeout_s=timeout_s,
             expected_size=expected_size,
+            expected_boot_id=expected_boot_id,
         ),
         errors,
     )
@@ -431,14 +565,15 @@ def validate_camera_endpoints(
 
     backend_dims: tuple[int, int] | None = None
     backend_ok = False
-    if stream_ok or capture_ok:
-        try:
-            backend_dims = verify_backend_camera_link(stream_url, capture_url)
-            backend_ok = True
-        except Exception as exc:
-            errors.append(f"Esp32HttpCameraLink: {exc}")
+    if clock_ok and (stream_ok or capture_ok):
+        backend_dims = _retry_step(
+            "Esp32HttpCameraLink",
+            lambda: verify_backend_camera_link(stream_url, capture_url),
+            errors,
+        )
+        backend_ok = backend_dims is not None
 
-    passed = index_ok and capture_ok and stream_ok and backend_ok
+    passed = index_ok and clock_ok and capture_ok and stream_ok and backend_ok
     result = EndpointValidationResult(
         passed=passed,
         ip_address=ip_address,
@@ -457,6 +592,11 @@ def validate_camera_endpoints(
         stream_frame_min_bytes=min(stream_sizes) if stream_sizes else None,
         stream_frame_median_bytes=float(statistics.median(stream_sizes)) if stream_sizes else None,
         stream_frame_max_bytes=max(stream_sizes) if stream_sizes else None,
+        clock_ok=clock_ok,
+        clock_boot_id=clock_boot_id,
+        clock_rtt_min_us=min(clock_rtts) if clock_rtts else None,
+        clock_rtt_median_us=float(statistics.median(clock_rtts)) if clock_rtts else None,
+        clock_rtt_max_us=max(clock_rtts) if clock_rtts else None,
     )
     if logger is not None:
         logger.log(

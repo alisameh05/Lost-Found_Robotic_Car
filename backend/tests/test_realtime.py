@@ -13,7 +13,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from shutil import copytree
 from threading import Event, Thread
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 from uuid import uuid4
 
 import httpx
@@ -2454,3 +2454,427 @@ def test_owner_loss_pauses_after_a_pending_pause_loses_its_lease(tmp_path: Path)
         assert snapshot["runtime"]["effective_session_state"] == "Paused"
         assert snapshot["active_session"]["revision"] == 2
         assert not snapshot["runtime"]["persistence_pending"]
+
+
+def test_ble_terminal_camera_clock_sync_failure_recovery_and_epoch_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.app.ble_terminal_link import STOP_BYTE
+    from backend.app.simulation import BLE_TERMINAL_CAMERA_PROFILE_NAME
+    from backend.tests.test_records import BASE
+
+    monkeypatch.setattr("backend.app.webcam.directshow_devices", lambda: [])
+
+    boot_a = "a" * 32
+    boot_b = "b" * 32
+    out = BytesIO()
+    Image.new("RGB", (320, 240), (10, 120, 200)).save(out, format="JPEG")
+    jpeg = out.getvalue()
+
+    class FakeBleTransport:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+
+        def poll(self) -> bool:
+            return True
+
+        def read(self) -> bytes:
+            return b""
+
+    transport = FakeBleTransport()
+
+    @contextmanager
+    def open_transport():
+        yield transport
+
+    class ClockCameraServer:
+        def __init__(self) -> None:
+            self.boot_id = boot_a
+            self.clock_mode = "ok"  # "ok", "fail", "slow_rtt"
+            self.seq = 0
+            self.stop = Event()
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.bind(("127.0.0.1", 0))
+            self.sock.listen(16)
+            self.sock.settimeout(0.05)
+            self.port = self.sock.getsockname()[1]
+            self.thread = Thread(target=self._serve, daemon=True)
+            self.thread.start()
+
+        def _serve(self) -> None:
+            while not self.stop.is_set():
+                try:
+                    conn, _ = self.sock.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                conn.settimeout(0.5)
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                buf = bytearray()
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(2048)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if b"\r\n\r\n" not in buf:
+                    conn.close()
+                    continue
+                head = bytes(buf[: buf.find(b"\r\n\r\n")])
+                lines = head.split(b"\r\n")
+                if lines[0].startswith(b"GET /clock "):
+                    try:
+                        if self.clock_mode == "fail":
+                            conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                        else:
+                            if self.clock_mode == "slow_rtt":
+                                sleep(0.012)
+                            nonce = ""
+                            for line in lines[1:]:
+                                k, sep, v = line.partition(b":")
+                                if sep and k.lower() == b"x-laf-request":
+                                    nonce = v.decode("ascii").strip()
+                                    break
+                            rx_us = int(perf_counter() * 1_000_000)
+                            tx_us = rx_us
+                            body = json.dumps({
+                                "boot_id": self.boot_id,
+                                "camera_rx_us": rx_us,
+                                "camera_tx_us": tx_us,
+                            }).encode("utf-8")
+                            conn.sendall((
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Cache-Control: no-store\r\n"
+                                f"X-LAF-Boot-Id: {self.boot_id}\r\n"
+                                f"X-LAF-Clock-Rx-Us: {rx_us}\r\n"
+                                f"X-LAF-Clock-Tx-Us: {tx_us}\r\n"
+                                f"X-LAF-Request: {nonce}\r\n"
+                                f"Content-Length: {len(body)}\r\n\r\n"
+                            ).encode("ascii") + body)
+                    except OSError:
+                        pass
+                    finally:
+                        conn.close()
+                    continue
+                Thread(target=self._stream_client, args=(conn,), daemon=True).start()
+
+        def _stream_client(self, conn: socket.socket) -> None:
+            with conn:
+                try:
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+                        b"Cache-Control: no-store\r\n\r\n"
+                    )
+                except OSError:
+                    return
+                active_boot = self.boot_id
+                while not self.stop.is_set():
+                    if self.boot_id != active_boot:
+                        active_boot = self.boot_id
+                        self.seq = 0
+                    self.seq += 1
+                    now_us = int(perf_counter() * 1_000_000) - 1000
+                    part = (
+                        (
+                            "--frame\r\nContent-Type: image/jpeg\r\n"
+                            f"Content-Length: {len(jpeg)}\r\n"
+                            f"X-LAF-Boot-Id: {active_boot}\r\n"
+                            f"X-LAF-Capture-Seq: {self.seq}\r\n"
+                            f"X-LAF-Capture-Us: {now_us}\r\n\r\n"
+                        ).encode("ascii")
+                        + jpeg
+                        + b"\r\n"
+                    )
+                    try:
+                        conn.sendall(part)
+                    except OSError:
+                        return
+                    sleep(0.03)
+
+        def close(self) -> None:
+            self.stop.set()
+            self.sock.close()
+            self.thread.join(timeout=1.0)
+
+    cam_sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert cam_sim is not None
+    devices = [device(1)]
+    controller = Controller(
+        SERIAL,
+        cam_sim.profile.bound("input_sample_deadline_ms") / 1000,
+        lambda: nullcontext(lambda: fresh_reports(devices)),
+        clock=perf_counter,
+    )
+    server = ClockCameraServer()
+    try:
+        server.clock_mode = "fail"
+        config = Config(
+            tmp_path,
+            backend_mode="ble_terminal",
+            controller_serial=SERIAL,
+            robot_camera_url=f"http://127.0.0.1:{server.port}/stream",
+        )
+        app = create_app(
+            config,
+            simulation=Simulation(cam_sim.profile, Observations(cam_sim), inference=lambda _: True),
+            ble_terminal_transport=open_transport,
+            controller=controller,
+        )
+        with TestClient(app, base_url=BASE) as client:
+            assert app.state.runtime.storage.monotonic is perf_counter
+            boot = client.get(API + "/bootstrap", headers={"Origin": ORIGIN}).json()
+            headers = auth(boot)
+            wait_for(client, "/health", headers, lambda h: status(h, "Command") == "Ready")
+            saved = submit(client, headers)
+            assert saved.status_code == 201
+            obj = saved.json()["result"]["object"]
+
+            # 1. Failed /clock keeps RobotVideo Unavailable, then recovers when /clock succeeds.
+            wait_for(client, "/health", headers, lambda h: (
+                status(h, "RobotVideo") == "Unavailable"
+                and status(h, "Command") == "Ready"
+                and status(h, "Controller") == "Ready"
+            ))
+            server.clock_mode = "ok"
+            wait_for(client, "/health", headers, lambda h: (
+                status(h, "RobotVideo") == "Ready"
+                and status(h, "AI") == "Ready"
+            ))
+
+            def ticket(channel: str) -> list[str]:
+                resp = client.post(
+                    API + "/websocket-tickets",
+                    headers=headers,
+                    json={"client_id": boot["client_id"], "channel": channel},
+                )
+                assert resp.status_code == 200
+                return ["laf.v1", "laf.ticket." + resp.json()["ticket"]]
+
+            ws_base = BASE.replace("http://", "ws://") + API
+            with (
+                client.websocket_connect(ws_base + "/events", headers={"Origin": ORIGIN}, subprotocols=ticket("events")) as events,
+                client.websocket_connect(ws_base + "/video/robot", headers={"Origin": ORIGIN}, subprotocols=ticket("robot-video")) as video,
+            ):
+                assert events.receive_json()["type"] == "snapshot"
+                lease = client.post(API + "/control-lease", headers=headers, json=acquire_body(boot)).json()
+                raw_frame = video.receive_bytes()
+                hlen = int.from_bytes(raw_frame[:4], "big")
+                meta = json.loads(raw_frame[4 : 4 + hlen])
+                validate("FrameMetadata", meta)
+                assert meta["source_clock_epoch"] == boot_a
+                assert meta["capture_age_bound_ms"] >= 2
+
+                events.send_json(heartbeat(boot, lease, 1, meta))
+                wait_for(client, "/snapshot", headers, lambda s: s["readiness"]["can_start"]["Controller"] is True)
+                started = client.post(
+                    API + "/sessions",
+                    headers=headers,
+                    json={
+                        "action_id": str(uuid4()),
+                        "expected_revision": obj["revision"],
+                        "client_id": boot["client_id"],
+                        "client_lease_id": lease["client_lease_id"],
+                        "object_id": obj["id"],
+                        "control_mode": "Controller",
+                    },
+                )
+                assert started.status_code in (200, 201), started.json()
+                session = started.json()["result"]["session"]
+                searching = wait_for(client, "/snapshot", headers, lambda s: s["active_session"] is not None)
+                gen = searching["runtime"]["control_generation"]
+                raw_active = video.receive_bytes()
+                hlen_active = int.from_bytes(raw_active[:4], "big")
+                meta_active = json.loads(raw_active[4 : 4 + hlen_active])
+                events.send_json(heartbeat(boot, lease, 2, meta_active, session_id=session["id"], control_generation=gen))
+                wait_for(client, "/snapshot", headers, lambda s: status(s, "DisplayedRobotVideo") == "Ready")
+
+                # 2. Boot-ID change triggers CameraEpochChanged and pauses without auto-resuming.
+                server.boot_id = boot_b
+                paused = wait_for(client, "/snapshot", headers, lambda s: (
+                    s["active_session"]["state"] == "Paused"
+                    and any(f["cause"] == "CameraEpochChanged" for f in s["failures"])
+                ))
+                assert paused["runtime"]["motion_permission"] == "Disarmed"
+                assert transport.writes[-1] == STOP_BYTE
+                wait_for(client, "/snapshot", headers, lambda s: status(s, "RobotVideo") == "Ready")
+                sleep(0.1)
+                still_paused = client.get(API + "/snapshot", headers=headers).json()
+                assert still_paused["active_session"]["state"] == "Paused"
+                assert still_paused["readiness"]["can_resume"] is False
+
+            # 3. Recover display, acknowledge, resume, then verify RTT > bound makes RobotVideo Unavailable.
+            with (
+                client.websocket_connect(ws_base + "/events", headers={"Origin": ORIGIN}, subprotocols=ticket("events")) as events2,
+                client.websocket_connect(ws_base + "/video/robot", headers={"Origin": ORIGIN}, subprotocols=ticket("robot-video")) as video2,
+            ):
+                assert events2.receive_json()["type"] == "snapshot"
+                lease2 = client.post(API + "/control-lease", headers=headers, json={
+                    **acquire_body(boot, takeover=True),
+                    "session_id": session["id"],
+                }).json()
+                raw_b = video2.receive_bytes()
+                hlen_b = int.from_bytes(raw_b[:4], "big")
+                meta_b = json.loads(raw_b[4 : 4 + hlen_b])
+                assert meta_b["source_clock_epoch"] == boot_b
+                events2.send_json(heartbeat(boot, lease2, 1, meta_b, session_id=session["id"], control_generation=lease2["control_generation"]))
+                restored_snap = wait_for(client, "/snapshot", headers, lambda s: any(
+                    f["cause"] == "CameraEpochChanged" and f["restored"] for f in s["failures"]
+                ))
+                failure_ids = [f["failure_id"] for f in restored_snap["failures"]]
+                ack = client.post(
+                    f"{API}/sessions/{session['id']}/actions",
+                    headers=headers,
+                    json={
+                        "action": "acknowledge",
+                        "action_id": str(uuid4()),
+                        "session_id": session["id"],
+                        "expected_revision": restored_snap["active_session"]["revision"],
+                        "client_id": boot["client_id"],
+                        "client_lease_id": lease2["client_lease_id"],
+                        "failure_ids": failure_ids,
+                    },
+                )
+                assert ack.status_code == 200
+                ack_rev = ack.json()["result"]["session"]["revision"]
+                wait_for(client, "/snapshot", headers, lambda s: s["readiness"]["can_resume"] is True)
+                resumed = client.post(
+                    f"{API}/sessions/{session['id']}/actions",
+                    headers=headers,
+                    json={
+                        "action": "resume",
+                        "action_id": str(uuid4()),
+                        "session_id": session["id"],
+                        "expected_revision": ack_rev,
+                        "client_id": boot["client_id"],
+                        "client_lease_id": lease2["client_lease_id"],
+                    },
+                )
+                assert resumed.status_code == 200
+                seq_at_resume = server.seq
+                resumed_snap = wait_for(client, "/snapshot", headers, lambda s: s["active_session"]["state"] == "Searching")
+                gen2 = resumed_snap["runtime"]["control_generation"]
+                while True:
+                    raw_b2 = video2.receive_bytes()
+                    hlen_b2 = int.from_bytes(raw_b2[:4], "big")
+                    meta_b2 = json.loads(raw_b2[4 : 4 + hlen_b2])
+                    if meta_b2["capture_seq"] > seq_at_resume:
+                        break
+
+                # Stale display past display_deadline_ms -> DisplayStale / Not live (DisplayedRobotVideo Unavailable).
+                for hb_seq in range(2, 18):
+                    events2.send_json(heartbeat(
+                        boot, lease2, hb_seq, meta_b2, session_id=session["id"], control_generation=gen2,
+                    ))
+                    sleep(0.1)
+                    snap = client.get(API + "/snapshot", headers=headers).json()
+                    if snap["lease"]["state"] == "Unowned":
+                        break
+                stale_snap = wait_for(client, "/snapshot", headers, lambda s: s["lease"]["state"] == "Unowned")
+                assert status(stale_snap, "DisplayedRobotVideo") == "Unavailable"
+                assert any(f["cause"] == "DisplayStale" for f in stale_snap["failures"])
+
+                # RTT > bound during periodic sync -> RobotVideo becomes Unavailable, then recovers.
+                server.clock_mode = "slow_rtt"
+                wait_for(client, "/snapshot", headers, lambda s: status(s, "RobotVideo") == "Unavailable")
+                server.clock_mode = "ok"
+                wait_for(client, "/snapshot", headers, lambda s: status(s, "RobotVideo") == "Ready")
+    finally:
+        server.close()
+
+
+def test_http_camera_clock_deadline_bounds_robot_video_and_motion(tmp_path: Path) -> None:
+    from backend.app.camera_link import ClockEstimate
+    from backend.app.esp32_http_camera import Esp32HttpCameraLink, parse_robot_camera_url
+    from backend.app.simulation import BLE_TERMINAL_CAMERA_PROFILE_NAME
+
+    cam_sim = load_simulation(BLE_TERMINAL_CAMERA_PROFILE_NAME)
+    assert cam_sim is not None
+    profile = cam_sim.profile
+    now = 50.0
+    boot_id = "c" * 32
+    out = BytesIO()
+    Image.new("RGB", (320, 240), (0, 128, 0)).save(out, format="JPEG")
+    jpeg = out.getvalue()
+
+    class StubLiveSink:
+        def __init__(self) -> None:
+            self.output: Direction | None = None
+            self.cause: str | None = None
+            self.failure = "CommandUnavailable"
+            self.latched_failure: str | None = None
+            self.deadlines: list[float] = []
+
+        def probe(self) -> bool:
+            return True
+
+        def pulse(self, _generation: int, direction: Direction, deadline: float) -> str | None:
+            self.output = direction
+            self.deadlines.append(deadline)
+            return None
+
+        def revoke(self, _generation: int, _cause: str) -> None:
+            self.output = None
+
+    sink = StubLiveSink()
+    link = Esp32HttpCameraLink(
+        profile,
+        parse_robot_camera_url("http://127.0.0.1:81/stream"),
+        lambda: now,
+        lambda: 1_800_000_000_000,
+    )
+    link._boot_id = boot_id
+    link._estimate = ClockEstimate(50_001_000, 100_000, 100_000, 49_900_000, 49_901_000)
+    revocations: list[Revocation] = []
+    rt = realtime.Realtime(
+        Simulation(profile, Observations(cam_sim), sink, lambda _: True),
+        "NOT_READY",
+        "boot-test",
+        lambda: now,
+        lambda: 1_800_000_000_000,
+        lambda _: True,
+        lambda: asyncio.sleep(0, result=None),
+        lambda *_: None,
+        lambda: None,
+        revocations.append,
+        lambda _: None,
+        lambda: None,
+    )
+    rt._http_camera = link
+    now = 50.8
+    capture = Capture("stream-1", boot_id, 1, 100_000, now, 2, 320, 240, jpeg, received_at_ms=1_800_000_000_000)
+    assert rt._admit_robot_capture(capture, profile) is True
+    assert rt.component_cause("RobotVideo") is None
+
+    # Set up an active Searching session with valid lease and evaluate motion up to clock_deadline.
+    rt._readiness.update({"Command": True, "Controller": True, "AI": True, "RobotVideo": True})
+    rt._storage_ready = True
+    rt._storage_until = now + 10.0
+    rt._inference_until = now + 10.0
+    rt._input_deadlines["Controller"] = now + 10.0
+    rt._active_session = "sess-1"
+    rt._active_owner = "obj-1"
+    rt._active_mode = "Controller"
+    rt._active_state = "Searching"
+    rt.active_revision = 1
+    rt._lease = realtime.Lease("client-1", "sess-1", "s" * 43, now + 10.0, now + 10.0, workspace=True, displayed=True)
+    scope = InputScope("boot-test", "sess-1", 1)
+    assert rt._motion is not None
+    rt._motion.accept(scope, None, now)
+    now += 0.01
+    rt._motion.accept(scope, InputSample(scope, now, controller_intent(())), now)
+    now += 0.01
+    rt._motion.accept(scope, InputSample(scope, now, controller_intent(("forward",))), now)
+    rt._evaluate_motion(now)
+    assert rt._motion.permission == "Armed"
+    assert sink.deadlines[-1] == pytest.approx(link.clock_deadline)
+
+    # Advance past link.clock_deadline (51.001) while capture_age_limit_ms (1500 ms -> 51.498) has NOT expired yet!
+    now = 51.050
+    assert rt.component_cause("RobotVideo") == "NOT_READY"
+    rt._evaluate_motion(now)
+    assert rt._lease is None
+    assert revocations[-1].reason == "RobotVideoUnavailable"
