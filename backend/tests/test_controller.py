@@ -15,10 +15,13 @@ PATH = r"\\?\hid#vid_054c&pid_09cc#sample#{4d1e55b2-f16f-11cf-88cb-001111000030}
 BT_PATH = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&09cc#8&1234abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
 
 
-def bt_report(*buttons: int, report_id: int = 0x11, hid_present: bool = True, disconnected: bool = False, tick: int = 100) -> bytes:
+def bt_report(
+    *buttons: int, report_id: int = 0x11, hid_present: bool = True, disconnected: bool = False,
+    tick: int = 100, size: int = 78,
+) -> bytes:
     hats = {frozenset(): 8, frozenset((11,)): 0, frozenset((12,)): 4, frozenset((13,)): 6,
             frozenset((14,)): 2, frozenset((11, 14)): 1}
-    report = bytearray(78)
+    report = bytearray(size)
     report[0] = report_id
     report[1] = 0x80 if hid_present else 0x00
     report[7] = (hats[frozenset(buttons) & {11, 12, 13, 14}]
@@ -61,7 +64,7 @@ def fresh_reports(devices: list[DeviceState]) -> tuple[DeviceState, ...]:
         updated: list[bytes] = []
         for index, report in enumerate(device_state.reports):
             t_bytes = ((tick + index) % 65536).to_bytes(2, "little")
-            if transport == "bluetooth" and len(report) == 78:
+            if transport == "bluetooth" and native.BT_REPORT_SIZE <= len(report) <= native.BT_MAX_REPORT_SIZE:
                 updated.append(report[:12] + t_bytes + report[14:])
             else:
                 updated.append(report[:10] + t_bytes + report[12:])
@@ -230,10 +233,11 @@ def test_path_transport_and_bluetooth_report_decoding() -> None:
     assert native.decode_ps4_report(usb_raw[0], "usb") == (0, "forward")
     assert native.decode_ps4_report(usb_raw[0], "bluetooth") is None
 
-    for report_id in (0x11, 0x12, 0x13, 0x14):
-        assert native.decode_ps4_report(bt_report(report_id=report_id, tick=42), "bluetooth") == (42, "neutral")
-    for button, intent in [(11, "forward"), (12, "backward"), (13, "left"), (14, "right")]:
-        assert native.decode_ps4_report(bt_report(button, tick=99), "bluetooth") == (99, intent)
+    for size in (78, 79, 80, native.BT_MAX_REPORT_SIZE):
+        for report_id in (0x11, 0x12, 0x13, 0x14):
+            assert native.decode_ps4_report(bt_report(report_id=report_id, tick=42, size=size), "bluetooth") == (42, "neutral")
+        for button, intent in [(11, "forward"), (12, "backward"), (13, "left"), (14, "right")]:
+            assert native.decode_ps4_report(bt_report(button, tick=99, size=size), "bluetooth") == (99, intent)
     assert native.decode_ps4_report(bt_report(11, 14, tick=101), "bluetooth") == (101, "invalid")
     assert native.decode_ps4_report(bt_report(11, 14, 1, tick=102), "bluetooth") == (102, "emergency")
     assert native.decode_ps4_report(bt_report(3, tick=103), "bluetooth") == (103, "neutral")
@@ -241,6 +245,7 @@ def test_path_transport_and_bluetooth_report_decoding() -> None:
     assert native.decode_ps4_report(bt_report(11, disconnected=True), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11, report_id=0x15), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11)[:64], "bluetooth") is None
+    assert native.decode_ps4_report(bt_report(11, size=native.BT_MAX_REPORT_SIZE + 1), "bluetooth") is None
     assert native.decode_ps4_report(bt_report(11), "usb") is None
 
 
