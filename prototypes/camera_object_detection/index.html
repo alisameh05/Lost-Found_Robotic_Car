@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PROTOTYPE — Lost &amp; Found photo search + gesture drive</title>
+  <style>
+    :root {
+      --bg: #0b1017; --panel: #121a24; --panel-2: #182230; --border: #263447;
+      --text: #e6edf3; --muted: #93a4b8; --accent: #38bdf8;
+      --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); line-height: 1.4; }
+    .banner { background: rgba(245,158,11,.14); color: var(--warn); border-bottom: 1px solid rgba(245,158,11,.45);
+      text-align: center; font-size: 12px; font-weight: 700; letter-spacing: .05em; padding: 6px 10px; text-transform: uppercase; }
+    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
+    h1 { font-size: 17px; margin: 0; }
+    h2 { font-size: 14px; margin: 0 0 10px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
+    .pill.ok { color: var(--ok); border-color: rgba(34,197,94,.45); }
+    .pill.warn { color: var(--warn); border-color: rgba(245,158,11,.45); }
+    .pill.err { color: var(--err); border-color: rgba(239,68,68,.45); }
+    main { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 14px; padding: 14px 20px; }
+    @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+    .row label { font-size: 12px; color: var(--muted); }
+    button, select, input[type=text], input[type=url] { font: inherit; font-size: 13px; color: var(--text); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 7px; padding: 6px 12px; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    button.primary { background: #0c4a6e; border-color: #0369a1; }
+    button.success { background: #14532d; border-color: #15803d; }
+    button.danger { background: #7f1d1d; border-color: #b91c1c; }
+    #estopBtn { background: #b91c1c; border-color: #ef4444; font-weight: 800; font-size: 15px; letter-spacing: .04em; padding: 10px 22px; }
+    .view { position: relative; background: #05080c; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); }
+    .view img { display: block; width: 100%; height: auto; min-height: 140px; }
+    .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .big { font-size: 20px; font-weight: 700; }
+    .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
+    .kv span:nth-child(odd) { color: var(--muted); }
+    #refCanvas { width: 100%; max-width: 420px; background: #070b11; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; touch-action: none; }
+    .guide { font-size: 13px; display: grid; grid-template-columns: repeat(5, auto); gap: 4px 14px; justify-content: start; }
+    .log { font-family: Consolas, monospace; font-size: 13px; color: var(--accent); min-height: 20px; }
+    #modal { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; align-items: center; justify-content: center; z-index: 10; }
+    #modal.open { display: flex; }
+    #modal .box { background: var(--panel); border: 2px solid var(--warn); border-radius: 12px; padding: 18px; width: min(560px, 94vw); max-height: 94vh; overflow: auto; }
+    #modal img { width: 100%; max-height: 52vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); margin: 8px 0; background: #05080c; }
+    .found { border-color: var(--ok); }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="banner" id="banner">PROTOTYPE — unqualified Fixture (no device or SM-2 qualification claimed)</div>
+  <header>
+    <h1>Photo search + gesture drive</h1>
+    <div class="pills">
+      <span class="pill" id="pillSearch">search: …</span>
+      <span class="pill" id="pillCar">car: …</span>
+      <span class="pill" id="pillCamera">camera: …</span>
+      <span class="pill" id="pillGesture">gestures: …</span>
+      <span class="pill" id="pillEngine">engine: …</span>
+    </div>
+  </header>
+
+  <main>
+    <div>
+      <section class="card">
+        <h2>Robot camera (ESP32-CAM) with live match box</h2>
+        <div class="view"><img id="robotImg" alt="Robot camera stream" /><canvas id="overlay"></canvas></div>
+        <div class="row">
+          <button id="startBtn" class="success" type="button">Start search</button>
+          <button id="pauseBtn" type="button">Pause</button>
+          <button id="resumeBtn" type="button">Resume</button>
+          <button id="stopBtn" type="button">End search</button>
+          <button id="estopBtn" type="button" title="Space bar">EMERGENCY STOP</button>
+        </div>
+        <div class="row">
+          <label for="camUrl">Camera URL</label>
+          <input id="camUrl" type="url" value="http://192.168.1.152" style="min-width: 240px;" />
+          <button id="camBtn" type="button">Connect</button>
+          <span class="muted" id="camMsg"></span>
+        </div>
+        <div class="muted" id="searchMsg">Set a reference photo and box, then start the search. Driving works only while a search is running.</div>
+      </section>
+
+      <section class="card">
+        <h2>Reference photo of the lost item</h2>
+        <div class="row">
+          <button id="useRobotBtn" class="primary" type="button">Use current robot frame</button>
+          <label class="primary" style="cursor:pointer; padding: 6px 12px; border: 1px solid var(--border); border-radius: 7px;">
+            Upload photo<input id="uploadInput" type="file" accept="image/jpeg,image/png" style="display:none;" />
+          </label>
+          <button id="centerBtn" type="button">Center box</button>
+        </div>
+        <canvas id="refCanvas" width="320" height="240"></canvas>
+        <div class="row">
+          <label for="modelSelect">Model</label>
+          <select id="modelSelect"></select>
+          <label for="labelInput">Label</label>
+          <input id="labelInput" type="text" value="target" style="max-width: 130px;" />
+          <button id="setPromptBtn" class="primary" type="button" disabled>Set target</button>
+          <button id="clearPromptBtn" type="button">Clear target</button>
+        </div>
+        <div class="muted" id="refMsg">Upload a photo, drag a tight box around the object, then press “Set target”.</div>
+      </section>
+    </div>
+
+    <div>
+      <section class="card">
+        <h2>Laptop webcam (gesture input, mirrored)</h2>
+        <div class="view"><img id="webcamImg" alt="Webcam gesture preview" /></div>
+        <div class="row"><span class="big" id="gestureLabel">…</span></div>
+        <div class="kv">
+          <span>Intent</span><span id="gIntent">–</span>
+          <span>Permission</span><span id="gPermission">–</span>
+          <span>Driving</span><span id="gAllowed">–</span>
+          <span>Problem</span><span id="gError">–</span>
+        </div>
+        <div class="guide" style="margin-top:10px;">
+          <b>0</b><b>1</b><b>2</b><b>3</b><b>4</b>
+          <span>stop</span><span>forward</span><span>backward</span><span>left</span><span>right</span>
+        </div>
+        <div class="muted" style="margin-top:6px;">Show 0 first, then hold a gesture. 5 fingers, no hand or two hands stop the car.</div>
+      </section>
+
+      <section class="card">
+        <h2>Car link</h2>
+        <div class="kv">
+          <span>Mode</span><span id="carMode">–</span>
+          <span>Link</span><span id="carReady">–</span>
+          <span>Output</span><span id="carOutput">–</span>
+          <span>Distance</span><span id="carProx">–</span>
+          <span>Search</span><span id="searchDetail">–</span>
+          <span>Detector</span><span id="detDetail">–</span>
+        </div>
+        <div class="log" id="carLog"></div>
+      </section>
+
+      <section class="card" id="foundCard" style="display:none;">
+        <h2>Found</h2>
+        <div id="foundMsg"></div>
+        <div class="row"><a id="evidenceLink" href="/api/evidence.jpg" download="evidence.jpg">Download evidence image</a></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="box">
+      <h2 id="modalTitle">Possible match — car stopped</h2>
+      <div class="muted" id="modalScore"></div>
+      <img id="evidenceImg" alt="Candidate match evidence" />
+      <div class="row">
+        <button id="confirmBtn" class="success" type="button">Confirm: this is it (Found)</button>
+        <button id="rejectBtn" class="danger" type="button">Reject: keep searching</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const ui = { roi: null, refImg: null, refDataUrl: null, dragging: false, start: null, lastState: null, streams: false, evidenceKey: "" };
+
+    function pill(el, text, cls) { el.textContent = text; el.className = "pill" + (cls ? " " + cls : ""); }
+    async function post(path, body) {
+      const resp = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : "{}" });
+      let data = {}; try { data = await resp.json(); } catch (_) {}
+      if (!resp.ok) throw new Error(data.error || resp.statusText);
+      return data;
+    }
+    async function act(path, msgEl) {
+      try { await post(path); } catch (e) { (msgEl || $("searchMsg")).textContent = e.message; }
+      poll();
+    }
+
+    // ---- state polling --------------------------------------------------------------------
+    async function poll() {
+      try {
+        const resp = await fetch("/api/state", { cache: "no-store" });
+        if (!resp.ok) throw new Error(resp.statusText);
+        render(await resp.json());
+      } catch (e) {
+        pill($("pillSearch"), "server unreachable", "err");
+      }
+    }
+
+    function render(s) {
+      ui.lastState = s;
+      const st = s.search.state;
+      pill($("pillSearch"), "search: " + st, st === "searching" ? "ok" : st === "candidate" ? "warn" : st === "found" ? "ok" : "");
+      const car = s.car;
+      pill($("pillCar"), "car: " + car.mode + (car.ready ? " ready" : " not ready"), car.ready ? "ok" : "err");
+      pill($("pillCamera"), s.camera.connected ? `camera ${s.camera.fps} fps` : "camera: no stream", s.camera.connected ? "ok" : "err");
+      const g = s.gesture;
+      pill($("pillGesture"), g.ready ? "gestures: on" : "gestures: unavailable", g.ready ? "ok" : "err");
+      pill($("pillEngine"), s.engine.prompt_set ? `target: ${s.engine.prompt_label}` : "no target set", s.engine.prompt_set ? "ok" : "warn");
+
+      $("gestureLabel").textContent = g.label;
+      $("gIntent").textContent = g.intent;
+      $("gPermission").textContent = g.permission;
+      $("gAllowed").textContent = g.driving_allowed ? "search running" : "off (start or resume the search)";
+      $("gError").textContent = g.error || "–";
+      $("carMode").textContent = car.mode === "simulated" ? "SIMULATED (no hardware)" : "HC-05 BLE terminal";
+      $("carReady").textContent = car.ready ? "ready" : (car.cause || "not ready");
+      $("carOutput").textContent = car.output || "stopped";
+      const prox = car.proximity;
+      $("carProx").textContent = prox ? (prox.distance_mm ? `${prox.distance_mm} mm (${prox.age_s}s ago)` : "no echo") : "–";
+      $("carLog").textContent = car.log ? "sent: " + car.log.map((e) => e.cmd).join(" ") : "";
+      $("searchDetail").textContent = `${st}; streak ${s.search.streak}/${s.search.consecutive_required}; rejected ${s.search.rejected}`;
+      const det = s.detection;
+      const last = det.last;
+      $("detDetail").textContent = det.error ? det.error : last ? `${last.detections.length} box(es), ${last.latency_ms} ms, ${det.frames_scanned} frames` : "idle";
+
+      $("startBtn").disabled = !s.engine.prompt_set || st === "candidate";
+      $("pauseBtn").disabled = st !== "searching";
+      $("resumeBtn").disabled = st !== "paused";
+      $("stopBtn").disabled = st === "idle";
+      if (st === "searching") $("searchMsg").textContent = "Searching. Hold a finger gesture to drive; the car stops when a match appears.";
+      else if (st === "paused") $("searchMsg").textContent = "Paused. Resume, then show 0 fingers before driving.";
+      else if (st === "idle") $("searchMsg").textContent = "Set a reference photo and box, then start the search.";
+
+      const modal = $("modal");
+      if (st === "candidate" && s.search.candidate) {
+        const key = JSON.stringify(s.search.candidate.box) + s.search.candidate.score;
+        if (ui.evidenceKey !== key) { ui.evidenceKey = key; $("evidenceImg").src = "/api/evidence.jpg?t=" + Date.now(); }
+        $("modalScore").textContent = `Match score ${s.search.candidate.score}. The car is stopped and gestures are frozen.`;
+        modal.classList.add("open");
+      } else { modal.classList.remove("open"); ui.evidenceKey = ""; }
+
+      const found = $("foundCard");
+      if (st === "found") {
+        found.style.display = "block"; found.classList.add("found");
+        $("foundMsg").textContent = `Operator confirmed: "${s.engine.prompt_label}" is Found (score ${s.search.candidate ? s.search.candidate.score : "–"}).`;
+      } else { found.style.display = "none"; }
+      drawOverlay(s);
+    }
+
+    function drawOverlay(s) {
+      const img = $("robotImg"), c = $("overlay");
+      c.width = img.clientWidth || 320; c.height = img.clientHeight || 240;
+      const ctx = c.getContext("2d");
+      ctx.clearRect(0, 0, c.width, c.height);
+      const last = s.detection.last;
+      if (!last || !["searching", "candidate"].includes(s.search.state)) return;
+      const sx = c.width / last.width, sy = c.height / last.height;
+      for (const d of last.detections) {
+        const hit = d.score >= s.search.match_conf;
+        ctx.strokeStyle = hit ? "#f59e0b" : "#38bdf8"; ctx.lineWidth = 2;
+        ctx.strokeRect(d.x1 * sx, d.y1 * sy, (d.x2 - d.x1) * sx, (d.y2 - d.y1) * sy);
+        ctx.fillStyle = ctx.strokeStyle; ctx.font = "12px Segoe UI";
+        ctx.fillText(`${d.label} ${d.score.toFixed(2)}`, d.x1 * sx + 3, Math.max(12, d.y1 * sy - 4));
+      }
+    }
+
+    // ---- controls ---------------------------------------------------------------------------
+    $("startBtn").onclick = () => act("/api/search/start");
+    $("pauseBtn").onclick = () => act("/api/search/pause");
+    $("resumeBtn").onclick = () => act("/api/search/resume");
+    $("stopBtn").onclick = () => act("/api/search/stop");
+    $("estopBtn").onclick = () => act("/api/estop");
+    $("confirmBtn").onclick = () => act("/api/candidate/confirm");
+    $("rejectBtn").onclick = () => act("/api/candidate/reject");
+    document.addEventListener("keydown", (e) => {
+      if (e.code !== "Space") return;
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
+      e.preventDefault();
+      act("/api/estop");
+    });
+    $("camBtn").onclick = async () => {
+      try { const r = await post("/api/camera", { base_url: $("camUrl").value.trim() }); $("camMsg").textContent = "Stream: " + r.stream_url; }
+      catch (e) { $("camMsg").textContent = e.message; }
+    };
+
+    // ---- reference photo + box --------------------------------------------------------------
+    function drawRef() {
+      const c = $("refCanvas"), ctx = c.getContext("2d");
+      ctx.clearRect(0, 0, c.width, c.height);
+      if (ui.refImg) ctx.drawImage(ui.refImg, 0, 0, c.width, c.height);
+      else { ctx.fillStyle = "#070b11"; ctx.fillRect(0, 0, c.width, c.height); ctx.fillStyle = "#64748b"; ctx.font = "13px Segoe UI"; ctx.fillText("Upload a photo of the lost item", 60, c.height / 2); }
+      if (ui.roi) { const [x, y, w, h] = ui.roi; ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h); ctx.fillStyle = "rgba(245,158,11,.14)"; ctx.fillRect(x, y, w, h); }
+    }
+    function loadRef(dataUrl) {
+      const img = new Image();
+      img.onload = () => {
+        ui.refDataUrl = dataUrl; ui.refImg = img;
+        const c = $("refCanvas"); c.width = img.width; c.height = img.height;
+        centerBox(); $("setPromptBtn").disabled = false;
+        $("refMsg").textContent = `Photo ${img.width}×${img.height}. Drag a tight box around the object, then press “Set target”.`;
+      };
+      img.src = dataUrl;
+    }
+    function centerBox() { if (!ui.refImg) return; const c = $("refCanvas"); ui.roi = [Math.round(c.width * .25), Math.round(c.height * .25), Math.round(c.width * .5), Math.round(c.height * .5)]; drawRef(); }
+    function pt(evt) { const c = $("refCanvas"), r = c.getBoundingClientRect(); return [Math.max(0, Math.min(c.width, (evt.clientX - r.left) / r.width * c.width)), Math.max(0, Math.min(c.height, (evt.clientY - r.top) / r.height * c.height))]; }
+    const rc = $("refCanvas");
+    rc.addEventListener("pointerdown", (e) => { if (!ui.refImg) return; ui.dragging = true; ui.start = pt(e); rc.setPointerCapture(e.pointerId); });
+    rc.addEventListener("pointermove", (e) => { if (!ui.dragging) return; const [cx, cy] = pt(e), [sx, sy] = ui.start; ui.roi = [Math.round(Math.min(sx, cx)), Math.round(Math.min(sy, cy)), Math.round(Math.abs(cx - sx)), Math.round(Math.abs(cy - sy))]; drawRef(); });
+    rc.addEventListener("pointerup", () => { ui.dragging = false; });
+    $("centerBtn").onclick = centerBox;
+    $("uploadInput").onchange = (e) => { const f = e.target.files && e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => loadRef(r.result); r.readAsDataURL(f); };
+    $("useRobotBtn").onclick = async () => {
+      try {
+        const resp = await fetch("/api/robot.jpg?t=" + Date.now(), { cache: "no-store" });
+        if (!resp.ok) throw new Error("No robot frame yet — connect the camera first.");
+        const blob = await resp.blob(); const r = new FileReader(); r.onload = () => loadRef(r.result); r.readAsDataURL(blob);
+      } catch (e) { $("refMsg").textContent = e.message; }
+    };
+    $("setPromptBtn").onclick = async () => {
+      if (!ui.refDataUrl || !ui.roi) return;
+      $("setPromptBtn").disabled = true; $("refMsg").textContent = "Encoding the visual prompt…";
+      try {
+        const r = await post("/api/prompt", { image_base64: ui.refDataUrl, roi: ui.roi, model: $("modelSelect").value, label: $("labelInput").value.trim() || "target" });
+        $("refMsg").textContent = `Target set (${r.model}, ${r.device}, warm-up ${r.warmup_ms} ms). Start the search when ready.`;
+      } catch (e) { $("refMsg").textContent = e.message; }
+      $("setPromptBtn").disabled = false; poll();
+    };
+    $("clearPromptBtn").onclick = async () => { try { await post("/api/prompt/clear"); $("refMsg").textContent = "Target cleared."; } catch (e) { $("refMsg").textContent = e.message; } poll(); };
+
+    // ---- boot -------------------------------------------------------------------------------
+    async function boot() {
+      try {
+        const h = await (await fetch("/api/health", { cache: "no-store" })).json();
+        const sel = $("modelSelect");
+        for (const m of h.available_models) { const o = document.createElement("option"); o.value = m; o.textContent = m; sel.appendChild(o); }
+        if (!h.available_models.length) $("refMsg").textContent = "No YOLOE checkpoints found in " + h.assets_dir;
+        if (h.default_camera_base) $("camUrl").value = h.default_camera_base;
+      } catch (_) {}
+      $("robotImg").src = "/api/robot.mjpg";
+      $("webcamImg").src = "/api/webcam.mjpg";
+      drawRef(); poll(); setInterval(poll, 250);
+    }
+    boot();
+  </script>
+</body>
+</html>
