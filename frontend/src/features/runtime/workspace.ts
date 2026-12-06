@@ -1,4 +1,4 @@
-import type { Channel, EventEnvelope, FrontendProfile, LeaseAcquire, LeaseRelease, LeaseResponse, Snapshot, StartRequest } from "@/generated/api-v1";
+import type { AiObservation, Channel, EventEnvelope, FrontendProfile, LeaseAcquire, LeaseRelease, LeaseResponse, Snapshot, StartRequest } from "@/generated/api-v1";
 import { localSearchPaths } from "@/lib/config";
 import { conforms } from "@/lib/fixture-contracts";
 import { openFrameDisplay } from "@/lib/frame-display";
@@ -6,6 +6,7 @@ import {
   socketOffer, type ApplicationTransport, type ClientContext, type EventSocket, type ProtectedRequest, type ReadResult,
   type ReadSocket, type SocketOffer,
 } from "@/lib/transport";
+import { createRobotOverlay } from "./robot-overlay";
 import { projectWorkspaceEvent, validSnapshot } from "./workspace-events";
 
 export type WorkspaceView = {
@@ -21,6 +22,9 @@ export type WorkspaceView = {
   retryRelease?: boolean;
   releaseNotice?: string;
   message?: string;
+  cameraFps?: number | null;
+  aiInferenceRate?: number | null;
+  aiObservation?: AiObservation | null;
 };
 
 export function reconnectDelay(backoff: number) {
@@ -164,7 +168,10 @@ export function openWorkspace({
   webcam.setAttribute("role", "img");
   webcam.setAttribute("aria-label", localGestures || deviceMode
     ? "Mirrored webcam preview and recognition" : "Fixture laptop webcam view");
-  let view: WorkspaceView = { eventsLive: false, previewLive: false, webcamLive: false, controlling: false, usable: false, acquiring: false };
+  let view: WorkspaceView = {
+    eventsLive: false, previewLive: false, webcamLive: false, controlling: false, usable: false, acquiring: false,
+    cameraFps: null, aiInferenceRate: null, aiObservation: null,
+  };
   let state: Snapshot | undefined;
   let disposed = false;
   let lease: { secret: string; generation: number; session: string | null; sequence: number } | undefined;
@@ -185,6 +192,18 @@ export function openWorkspace({
     view = { ...view, ...changes };
     update(view);
   }
+
+  function isSearchActive() {
+    return state?.active_session?.state === "Searching" && state?.runtime.effective_session_state === "Searching";
+  }
+
+  const robotOverlay = createRobotOverlay({
+    canvas: robot,
+    profile,
+    monotonic: () => performance.now(),
+    isSearchActive,
+    report,
+  });
 
   function usable() {
     const bounds = robot.getBoundingClientRect();
@@ -262,6 +281,7 @@ export function openWorkspace({
 
   function applySnapshot(next: Snapshot, event: EventEnvelope) {
     state = next;
+    if (!isSearchActive()) robotOverlay.clearOverlay();
     if (retainedRelease && view.retryRelease && releaseObserved(retainedRelease)) {
       retainedRelease = undefined;
       report({ retryRelease: false, releaseNotice: undefined });
@@ -335,14 +355,18 @@ export function openWorkspace({
       profile, source, monotonic: () => performance.now(),
       serverTime: connectedBackend ? () => ticketClock && ticketClock.issued + Math.ceil(performance.now() - ticketClock.requested) : serverTime,
       decode: (jpeg) => createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }), { imageOrientation: "none" }),
-      present(image) {
+      frameReceived: source === "robot"
+        ? (metadata, expires) => { robotOverlay.recordFrameDeadline(metadata, expires); }
+        : undefined,
+      present(image, metadata) {
         if (connectedBackend && !view.eventsLive) return false;
         if (!surface.isConnected || document.visibilityState !== "visible" || !surface.checkVisibility({ visibilityProperty: true })) return false;
         const drawing = surface.getContext("2d", { alpha: false });
         if (!drawing || drawing.isContextLost() || !surface.clientWidth || !surface.clientHeight) return false;
         if (surface.width !== image.width) surface.width = image.width;
         if (surface.height !== image.height) surface.height = image.height;
-        drawing.drawImage(image, 0, 0);
+        if (source === "robot") robotOverlay.presentFrame(drawing, image, metadata);
+        else drawing.drawImage(image, 0, 0);
         if (drawing.isContextLost()) return false;
         if (source === "robot" && (awaitingDraw || rotationPending) && !waitingForWorkspace) {
           awaitingDraw = false;
@@ -350,13 +374,20 @@ export function openWorkspace({
         }
         return true;
       },
+      expired() {
+        if (source === "robot") robotOverlay.clearOverlay();
+      },
       changed(live) {
         if (live) connection.healthy();
         if (source === "webcam") { report({ webcamLive: live }); return; }
+        if (!live) robotOverlay.clearOverlay();
         if (!live && !waitingForWorkspace && !awaitingDraw) reportIneligible("Control was released when the robot preview stopped updating.", false);
         report({ previewLive: live });
       },
-      epochChanged() { connection.reconnect(); },
+      epochChanged() {
+        if (source === "robot") robotOverlay.resetStream(false);
+        connection.reconnect();
+      },
       timingLost: connectedBackend ? (): void => { connection.reconnect(); } : undefined,
     });
     const connection = readChannel<ReadSocket>({
@@ -373,9 +404,14 @@ export function openWorkspace({
       reset() {
         connection.reconnect();
         display.reset();
-        surface.getContext("2d")?.clearRect(0, 0, surface.width, surface.height);
+        if (source === "robot") robotOverlay.resetStream(true);
+        else surface.getContext("2d")?.clearRect(0, 0, surface.width, surface.height);
       },
-      dispose() { connection.dispose(); display.reset(); },
+      dispose() {
+        connection.dispose();
+        display.reset();
+        if (source === "robot") robotOverlay.resetStream(false);
+      },
     };
   }
 

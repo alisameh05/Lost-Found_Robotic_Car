@@ -1793,6 +1793,9 @@
       "WorkspaceHeartbeat": {
         "$ref": "./schemas.json#/$defs/WorkspaceHeartbeat"
       },
+      "AiObservation": {
+        "$ref": "./schemas.json#/$defs/AiObservation"
+      },
       "FrameMetadata": {
         "$ref": "./schemas.json#/$defs/FrameMetadata"
       },

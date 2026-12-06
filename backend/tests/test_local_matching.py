@@ -10,6 +10,7 @@ import pytest
 from PIL import Image
 
 from backend.app import realtime
+from backend.app.simulation import CandidateObservation, InferenceSample
 from backend.app.storage import RecordsStorage
 from backend.tests.test_candidate_review import review
 from backend.tests.test_realtime import (
@@ -250,3 +251,115 @@ def test_prompt_read_failure_allows_worker_recovery(
         ))
         assert failed and restored["runtime"]["motion_permission"] == "Disarmed"
         assert not restored["readiness"]["can_resume"] and not (spawned_matcher / "prompt.json").exists()
+
+
+def test_ai_observation_attached_cleared_and_suppressed_across_lifecycle(
+    tmp_path: Path, spawned_matcher: Path,
+) -> None:
+    with service(tmp_path, local_vision=True) as laf, driving_search(laf) as (headers, driver):
+        await_file(spawned_matcher / "prompt.json")
+        # Searching state attaches searching observation with null box/confidence.
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None and driver.latest.get("ai_observation") is not None
+        ))
+        assert driver.latest is not None
+        searching_obs = driver.latest["ai_observation"]
+        assert searching_obs["state"] == "searching"
+        assert searching_obs["box"] is None and searching_obs["confidence"] is None
+        assert searching_obs["capture_sequence"] >= 1
+        sent_ids = [item["frame_id"] for item in tuple(driver.received_frames)]
+        assert len(sent_ids) == len(set(sent_ids))
+
+        # Ageing the analysed frame past capture_age_limit_ms clears ai_observation on fresh frames.
+        publish(spawned_matcher / "request", "hold")
+        await_file(spawned_matcher / "frame.json")
+        held = json.loads((spawned_matcher / "frame.json").read_text(encoding="utf-8"))
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None
+            and driver.latest["capture_seq"] > held["sequence"]
+            and driver.latest.get("ai_observation") is None
+        ))
+        (spawned_matcher / "release").touch()
+
+        # Pause clears ai_observation; Resume rotates generation so pre-analysis frames stay null.
+        pause = search_action(laf, headers, driver, "pause", 1)
+        assert pause.status_code in (200, 202), pause.text
+        paused = wait_for(laf.http, "/snapshot", headers, lambda state: state["active_session"]["state"] == "Paused")
+        paused_seq = driver.latest["capture_seq"] if driver.latest else 0
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None and driver.latest["capture_seq"] > paused_seq
+            and driver.latest.get("ai_observation") is None
+        ))
+        (spawned_matcher / "release").unlink(missing_ok=True)
+        publish(spawned_matcher / "request", "hold")
+        wait_for(laf.http, "/snapshot", headers, lambda state: state["readiness"]["can_resume"])
+        resume = search_action(laf, headers, driver, "resume", paused["active_session"]["revision"])
+        assert resume.status_code in (200, 202), resume.text
+        await_file(spawned_matcher / "frame.json")
+        wait_for(laf.http, "/snapshot", headers, lambda state: state["active_session"]["state"] == "Searching")
+        assert driver.latest is not None and driver.latest.get("ai_observation") is None
+        (spawned_matcher / "release").touch()
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None and driver.latest.get("ai_observation") is not None
+        ))
+
+        # Raise candidate, reject it, and verify suppressed state with box and confidence after resume.
+        (spawned_matcher / "release").unlink(missing_ok=True)
+        publish(spawned_matcher / "request", "candidate")
+        await_file(spawned_matcher / "frame.json")
+        (spawned_matcher / "release").touch()
+        match, session = review(laf, headers)
+        rejected = search_action(laf, headers, driver, "reject", session["revision"], candidate_id=match["id"])
+        assert rejected.status_code in (200, 202), rejected.text
+        paused_after_reject = wait_for(laf.http, "/snapshot", headers,
+                                       lambda state: state["active_session"]["state"] == "Paused")
+        publish(spawned_matcher / "candidate.json",
+                json.dumps({"box": [2.25, 3.5, 6.25, 9.5], "confidence": 0.72}))
+        wait_for(laf.http, "/snapshot", headers, lambda state: state["readiness"]["can_resume"])
+        resumed = search_action(laf, headers, driver, "resume", paused_after_reject["active_session"]["revision"])
+        assert resumed.status_code in (200, 202), resumed.text
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None
+            and driver.latest.get("ai_observation") is not None
+            and driver.latest["ai_observation"]["state"] == "suppressed"
+        ))
+        suppressed = driver.latest["ai_observation"]
+        assert suppressed["box"] == {"x": 2, "y": 3, "width": 5, "height": 7}
+        assert suppressed["confidence"] == 0.72
+        assert len(laf.http.get(f"{API}/sessions/{session['id']}/matches", headers=headers).json()["items"]) == 1
+
+
+def test_fixture_inference_attaches_searching_and_suppressed_observations(tmp_path: Path) -> None:
+    detect = False
+
+    def infer(sample: InferenceSample) -> bool | CandidateObservation:
+        if not detect or sample.scope is None or sample.frame_id is None or sample.capture is None:
+            return True
+        return CandidateObservation(
+            sample.scope, sample.frame_id, sample.capture.stream_epoch, sample.capture.clock_epoch,
+            sample.capture.sequence, (10.0, 20.0, 30.0, 40.0), confidence=0.91,
+        )
+
+    with service(tmp_path, inference=infer) as laf, driving_search(laf) as (headers, driver):
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None and driver.latest.get("ai_observation") is not None
+        ))
+        assert driver.latest is not None
+        assert driver.latest["ai_observation"]["state"] == "searching"
+        detect = True
+        match, session = review(laf, headers)
+        rejected = search_action(laf, headers, driver, "reject", session["revision"], candidate_id=match["id"])
+        assert rejected.status_code in (200, 202), rejected.text
+        paused = wait_for(laf.http, "/snapshot", headers, lambda state: state["active_session"]["state"] == "Paused")
+        wait_for(laf.http, "/snapshot", headers, lambda state: state["readiness"]["can_resume"])
+        resumed = search_action(laf, headers, driver, "resume", paused["active_session"]["revision"])
+        assert resumed.status_code in (200, 202), resumed.text
+        wait_for(laf.http, "/snapshot", headers, lambda _: (
+            driver.latest is not None
+            and driver.latest.get("ai_observation") is not None
+            and driver.latest["ai_observation"]["state"] == "suppressed"
+        ))
+        assert driver.latest is not None
+        obs = driver.latest["ai_observation"]
+        assert obs["box"] == {"x": 10, "y": 20, "width": 30, "height": 40}
+        assert obs["confidence"] == 0.91

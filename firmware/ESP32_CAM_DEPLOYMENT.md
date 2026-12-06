@@ -71,6 +71,55 @@ The presence of a WCH CH340 USB-UART bridge does **not** guarantee functional so
 - Full-flash erasure (`erase-flash` / `-e`) is never executed unless both `-AllowFullErase` and `-ConfirmFullErase` are passed.
 - Passive UART0 monitoring always sets `dtr = False` and `rts = False` **before** calling `serial.open()` to prevent unintended Win32 `SetCommState` resets.
 
+## Verified Hardware Bench Record (2026-12-06 — Ticket #141 Combined Live Bench / OV2640 + RTX 4050 + DirectShow Webcam)
+
+> **Device Evidence Label & Disclosures:** Measurements below were captured on 2026-12-06 with the real OV2640 ESP32-CAM (`192.168.1.152`, `TCP_NODELAY` + boundary/part-header coalesced firmware), real RTX 4050 Laptop GPU (`yoloe-26s-seg.pt`), and real DirectShow laptop webcam (`Integrated Camera`, CPU Hand Landmarker) running concurrently in `ble_terminal` mode (`ble-terminal-camera-v1`). Real launcher startup (`backend.launcher --bluetooth-terminal --robot-camera-url http://192.168.1.152:81/stream`) verified `Backend`, `Storage`, `QualificationProfile`, `RobotVideo`, `Webcam`, and `AI` all reached `Ready`, while `Command` (HC-05 BLE `C6:1F:72:B5:76:EA`) was `Unavailable` because the physical car/HC-05 was unpowered; per operator confirmation ("test cameras only"), the active search bench used a labelled loopback `StubTerminalTransport` solely for the command sink. Wi-Fi credentials were injected transiently outside Git and are absent from all logs and evidence.
+
+- **ESP32-CAM Live Stream & Clock Sync (`TCP_NODELAY` update, pre-search 100-frame link check on `192.168.1.152`):**
+  - Initial `/clock`: `41.9 ms`; mid-stream `/clock` resyncs at frame 44 (`90.6 ms`, uncertainty `29,815 µs`) and frame 73 (`95.8 ms`, uncertainty `84,990 µs`).
+  - `100` consecutive `640x480` frames in `7.43 s` (`13.46 fps`); `capture_age_bound_ms` `33 ms` min / `84 ms` median / `329 ms` p95 / `454 ms` max (all `<= 500 ms` SM-4).
+  - Deploy validator (`validate_camera_endpoints('192.168.1.152')`): `passed: true`, `clock_rtt_min_us: 40,349`, `clock_rtt_median_us: 74,538.0`, `clock_rtt_max_us: 75,385`, `stream_frame_min_bytes: 8,340`, `stream_frame_median_bytes: 8,564.0`, `stream_frame_max_bytes: 8,632`.
+- **Combined Concurrent `Searching` Run (`10.01 s`, live ESP32-CAM + RTX 4050 YOLOE + DirectShow Webcam + WebSockets):**
+  - **Robot camera VGA (`/video/robot`):** `55` frames (`5.5 fps`), `640x480`, `8,182` bytes (dark static desk scene).
+  - **Camera-to-display latency vs SM-4 (`<= 500 ms`):** `capture_age_bound_ms` `51.0` min / `238.0` median / `585.0` p95 / `918.0` max; Pillow JPEG decode `1.02` min / `2.34` median / `3.17` p95 / `12.32` max; total `53.72 ms` min / `239.63 ms` median / `587.43 ms` p95 / `920.03 ms` max (**median meets SM-4 `<= 500 ms`; p95/max tail exceeded `500 ms` under concurrent Wi-Fi + backend load**).
+  - **YOLOE at VGA on RTX 4050 (`yoloe-26s-seg.pt`):** `7` exchanges (`0.7 Hz`; `0.5 Hz` distinct observations) in Phase A and `13` exchanges (`1.29 Hz`; `28.21 ms` median / `99.48 ms` max) in Phase B; observed `ai_observation.state == "searching"` on live frames (`candidate_sample: null` on the dark static desk scene).
+  - **Laptop webcam under the same load (`/video/webcam`):** `101` frames (`10.09 fps`), `capture_age_bound_ms` `106.0` min / `137.0` median / `160.0` p95 / `261.0` max, total preview latency `139.68 ms` median (`162.38 ms` p95).
+- **Recorded-Scene GPU Overlay Lifecycle Replay (`bus.jpg` -> `zidane.jpg` `640x360` via loopback HTTP/MJPEG `/clock` + real RTX 4050 + real DirectShow webcam, NOT live camera pixels):**
+  - `19.74–20.74 fps`, `43,027` bytes/frame, YOLOE `21.94 ms` min / `39.86 ms` median / `149.40 ms` max; observed `candidate` (`box={x:374, y:21, width:201, height:339}`, `confidence=0.4485`) -> `candidate_pending` Match Review -> `Reject` -> `Resume` -> `suppressed` (`box={x:374, y:21, width:201, height:339}`, `confidence=0.4485`) concurrently with `10.37 fps` webcam preview.
+
+## Verified Hardware Bench Record (2026-12-06 — Ticket #140 OV2640 Clock Exchange & SM-4 Latency / COM5 — PASSED)
+
+> **Device Evidence Label:** Real ESP32-CAM (`OV2640` + `ESP32-CAM-MB`) hardware measurements below are device deployment evidence, distinct from fixture/simulator checks. `ble_terminal_camera/profile.json` stays labeled `evidence_kind: "Fixture"`.
+
+- **Compilation & Flash (`esp32:esp32:esp32cam`):** Staged compilation outside Git succeeded (`1,047,984` bytes / `3,145,728` max, app SHA-256 `d189eb3f1853d2599c5131cc4762b8e66db12d1abb058f56626243b82d8d85a0`, `psram_enabled: true`). Flashed and verified on `COM5` (`esptool_default_reset` -> `esptool_run_hard_reset`, IP `192.168.1.152`, `psram_found: true`, `camera_sensor_pid: 0x0026`).
+- **Wi-Fi `/clock` Exchange (40 consecutive samples on `192.168.1.152:80/clock`):**
+  - HTTP round-trip (`received_us - sent_us` after TCP connect): `29,747` µs min / `74,848.0` µs median / `119,894` µs p95 / `134,724` µs max.
+  - Camera processing time (`camera_tx_us - camera_rx_us`): `23`–`27` µs (`23.0` µs median).
+  - Clock offset uncertainty (`high - low` incl. drift guard): `29,787` µs min / `74,978.0` µs median / `120,115` µs p95 / `134,975` µs max.
+  - Total TCP connect + HTTP `/clock` duration: `43,629` µs min / `93,221.0` µs median / `146,237` µs p95 / `170,342` µs max (validator 5-probe burst observed up to `285,103` µs).
+  - Calibrated non-qualified profile values from evidence: `camera_sync_max_rtt_us: 350000`, `clock_uncertainty_limit_us: 350000`, `camera_sync_interval_ms: 5000`.
+- **Live `:81/stream` VGA Acquisition Age & SM-4 Latency (50 consecutive `640x480` frames via `Esp32HttpCameraLink` + Pillow decode):**
+  - Stream rate: `19.02` fps (`8,156` bytes across static scene; validator 5-frame burst `9,701`–`9,824` bytes at `10.23` fps).
+  - Conservative `capture_age_bound_ms` (capture + Wi-Fi + uncertainty): `41` ms min / `98.0` ms median / `242` ms p95 / `282` ms max.
+  - JPEG decode time: `1.08` ms min / `2.35` ms median / `3.0` ms p95 / `75.99` ms max.
+  - Total camera-to-display bound (`capture_age_bound_ms + decode_ms`): `43.14` ms min / `104.17` ms median / `244.15` ms p95 / `284.13` ms max — all 50 frames within **SM-4 (`<= 500 ms`)**.
+- **Deploy Validator (`validate_camera_endpoints('192.168.1.152')`):** `passed: true` (`index_ok`, `capture_ok`, `stream_ok`, `clock_ok`, `backend_link_ok` all `true`).
+
+## Verified Hardware Bench Record (2026-12-06 — Ticket #137 OV2640 Hardware-JPEG VGA / COM5 — PASSED)
+
+> **Device Evidence Label:** Real ESP32-CAM (`OV2640` + `ESP32-CAM-MB`) hardware measurements below are device deployment evidence, distinct from fixture/simulator checks. Wi-Fi credentials were injected transiently outside Git and redacted from all logs and reports.
+
+- **Target Host & Toolchain:** Windows 11 Pro, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).
+- **Discovered Programmer & Driver:** `USB-SERIAL CH340 (COM5)` (`USB\VID_1A86&PID_7523\5&5E7D000&0&5`, `Status=OK`, `ConfigManagerErrorCode=0`), signed WCH driver `ch341ser.inf` (`oem115.inf`, `wch.cn`, `3.9.2024.9`).
+- **Target Chip & MAC:** `ESP32-D0WD-V3 (revision v3.1)`, `40MHz` crystal, MAC `84:1f:e8:69:58:e4`.
+- **Compilation (`esp32:esp32:esp32cam`):** Staged compilation succeeded outside Git (`1,046,816` bytes / `3,145,728` max, `dio`, `80m`, `4MB`, `-DBOARD_HAS_PSRAM`, AI Thinker GPIO pins verified, app SHA-256 `51b8a403fa60b2b8600828c3fb92fffb3f59b13c7af9fbb6c7bec151f6aa6fc3`, `credential_source: environment`).
+- **Flash & Post-Upload Boot (`esptool_default_reset` → `esptool_run_hard_reset`):** Synced, flashed, and verified across all 4 segments at `115200` baud; booted cleanly into normal SPI flash boot (`psram_found: true`, `camera_sensor_pid: 0x0026`, `JPEG_QUALITY = 14`, `FRAMESIZE_VGA`, `fb_count = 2`, `CAMERA_GRAB_LATEST`, zero brownout/WDT loops, Wi-Fi IP `192.168.1.152`).
+- **Live Wi-Fi HTTP/MJPEG & Backend SOF Validation (`Exit 0` / `SUCCESS`):**
+  - `GET http://192.168.1.152/` → HTTP `200`, `text/html`, reported sensor PID, `640x480`, quality `14`, PSRAM `yes`, and 32-hex boot ID (`index_ok: true`).
+  - `GET http://192.168.1.152/capture` → HTTP `200`, `image/jpeg`, `12,868` bytes, `640x480` (`capture_ok: true`).
+  - `GET http://192.168.1.152:81/stream` → HTTP `200`, `multipart/x-mixed-replace`, `5` verified `640x480` frames, measured `16.0` fps, frame bytes `12,727` min / `12,911.0` median / `12,970` max (well under the `131,072`-byte total frame envelope limit; `stream_ok: true`).
+  - `backend.app.esp32_http_camera.Esp32HttpCameraLink` → admitted live `640x480` VGA frame via bounded JPEG SOF validation (`backend_link_ok: true`).
+
 ## Verified Hardware Bench Record (2026-12-05 — OV2640 + ESP32-CAM-MB / COM8 — PASSED)
 
 - **Target Host & Toolchain:** Windows 11 Pro, `arduino-cli` `1.6.0`, `esp32:esp32` `3.3.13`, `esptool` `5.3.1`, `.local-runtime\venv\Scripts\python.exe` (`Python 3.11.14`, `pyserial 3.5`).

@@ -8,7 +8,7 @@ from hashlib import sha256
 from importlib import import_module
 from importlib.metadata import version
 from pathlib import Path
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Lock, Thread
 from time import monotonic, sleep
 from typing import Any
 from uuid import uuid4
@@ -29,6 +29,20 @@ TASK_SIZE = 7819105
 TASK_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
 VERSIONS = {"mediapipe": "0.10.32", "opencv-contrib-python": "4.11.0.86", "numpy": "1.26.4"}
 CAMERA_ENUM_VERSION = "1.4.0"
+_NATIVE_IMPORT_LOCK = Lock()
+
+
+def _import_native(name: str) -> Any:
+    with _NATIVE_IMPORT_LOCK:
+        return import_module(name)
+
+
+def warmup_native_imports() -> None:
+    """Complete OpenCV sys.path bootstrap before worker threads or spawned processes start."""
+    try:
+        _import_native("cv2")
+    except (ImportError, OSError):
+        pass
 
 
 @dataclass(frozen=True)
@@ -98,8 +112,9 @@ class Webcam:
         with self._changed:
             self._stop.set()
             self._changed.notify_all()
+        timeout = max(1.0, self._deadline + 0.5)
         for thread in self._threads:
-            thread.join(timeout=0.2)
+            thread.join(timeout=timeout)
 
     def recognition_ready(self) -> bool:
         with self._changed:
@@ -138,9 +153,8 @@ class Webcam:
             at = result.frame.at
             sample = None
             if scope and result.frame.scope == scope:
-                if frame.sequence > result.frame.sequence + 1:
-                    # Capture advanced beyond the in-flight frame. Clear the
-                    # old hold immediately without extending recognition health.
+                if frame.sequence > result.frame.sequence and frame.at - at >= self._deadline * 0.65:
+                    # Capture kept advancing while recognition stalled well past normal overlap.
                     sample = InputSample(scope, frame.at, "invalid") if frame.scope == scope else None
                 elif interruption and interruption.scope == scope and interruption.at < at:
                     # Consume an intervening stop before any newer hold can renew.
@@ -154,6 +168,7 @@ class Webcam:
     def _capture(self) -> None:
         last_error: str | None = None
         while not self._stop.is_set():
+            reopen_delay = False
             try:
                 with self._camera() as read:
                     last_error = None
@@ -186,8 +201,13 @@ class Webcam:
                                 slow_streak, MAX_CONSECUTIVE_SLOW_FRAMES,
                             )
                             if slow_streak >= MAX_CONSECUTIVE_SLOW_FRAMES:
+                                LOGGER.warning(
+                                    "Webcam capture stalled (%d consecutive slow frames); retrying in %.2fs",
+                                    slow_streak, RETRY_SECONDS,
+                                )
                                 self._clear_capture()
-                                epoch, sequence, slow_streak = uuid4().hex, 0, 0
+                                reopen_delay = True
+                                break
                             continue
                         slow_streak = 0
                         sequence += 1
@@ -200,6 +220,8 @@ class Webcam:
                 log("Webcam capture unavailable (%s); retrying in %.2fs", detail, RETRY_SECONDS)
                 last_error = detail
                 self._clear_capture()
+                reopen_delay = True
+            if reopen_delay:
                 self._stop.wait(RETRY_SECONDS)
 
     def _clear_capture(self) -> None:
@@ -216,6 +238,7 @@ class Webcam:
         last_error: str | None = None
         while not self._stop.is_set():
             stable = StableGesture()
+            recognized_sequence = 0
             try:
                 with self._recognizer() as recognize:
                     last_error = None
@@ -228,6 +251,7 @@ class Webcam:
                             break
                         if previous is None or (frame.epoch, frame.scope) != (previous.epoch, previous.scope):
                             stable = StableGesture()
+                            recognized_sequence = 0
                         previous = frame
                         pose = recognize(frame.bgr)
                         with self._changed:
@@ -236,17 +260,19 @@ class Webcam:
                                     or not 0 <= self._clock() - frame.at < self._deadline):
                                 continue
                             # A timely result from this epoch proves recognition is working.
-                            # A superseded frame cannot drive gesture stabilization or motion.
                             self._last_recognized = frame.epoch, frame.at
-                            if latest is not frame:
-                                continue
                             if frame.scope == self._scope:
-                                intent, label = stable.accept(pose, frame.at, frame.sequence)
+                                recognized_sequence += 1
+                                intent, label = stable.accept(pose, frame.at, recognized_sequence)
                             else:
+                                stable = StableGesture()
+                                recognized_sequence = 0
                                 intent, label = "invalid", "Waiting for a fresh hand sample"
+                            if latest is not frame and self._result is None and intent == "invalid":
+                                continue
                             self._result = Recognition(frame, intent, label)
                             if frame.scope and intent in ("invalid", "neutral"):
-                                self._interruption = InputSample(frame.scope, frame.at, "invalid")
+                                self._interruption = InputSample(frame.scope, frame.at, intent)
                             self._changed.notify_all()
             except Exception as error:
                 detail = str(error)
@@ -270,7 +296,6 @@ class Webcam:
                     continue
                 frame, label = latest, "Gesture recognition unavailable"
                 if (result is not None and result.frame.epoch == latest.epoch
-                        and latest.sequence <= result.frame.sequence + 1
                         and self._clock() - result.frame.at < self._deadline):
                     frame, label = result.frame, result.label
                 if previous and frame.epoch == previous.epoch and frame.sequence <= previous.sequence:
@@ -292,8 +317,8 @@ class Webcam:
 def directshow_devices() -> list[tuple[int, str, str]]:
     if version("cv2-enumerate-cameras") != CAMERA_ENUM_VERSION:
         raise OSError("The pinned camera enumerator is required.")
-    cv = import_module("cv2")
-    enumerate_cameras = import_module("cv2_enumerate_cameras").enumerate_cameras
+    cv = _import_native("cv2")
+    enumerate_cameras = _import_native("cv2_enumerate_cameras").enumerate_cameras
     return [(device.index, device.name, device.path) for device in enumerate_cameras(cv.CAP_DSHOW)]
 
 
@@ -312,7 +337,7 @@ def resolve_default_windows_camera(explicit_path: str | None) -> str | None:
 def open_windows_camera(device_path: str | None) -> Iterator[ReadFrame]:
     if not device_path or version("opencv-contrib-python") != VERSIONS["opencv-contrib-python"]:
         raise OSError("Select the verified DirectShow camera and install the pinned runtime.")
-    cv = import_module("cv2")
+    cv = _import_native("cv2")
     matching = [(index, path) for index, _, path in directshow_devices()
                 if path and path.casefold() == device_path.casefold()]
     if len(matching) != 1 or cv.__version__ != "4.11.0":
@@ -367,8 +392,8 @@ def open_hand_landmarker(assets: Path | None) -> Iterator[Recognize]:
         model = stream.read(TASK_SIZE + 1)
     if len(model) != TASK_SIZE or sha256(model).hexdigest() != TASK_SHA256:
         raise OSError("The Hand Landmarker asset failed validation.")
-    mp = import_module("mediapipe")
-    cv = import_module("cv2")
+    cv = _import_native("cv2")
+    mp = _import_native("mediapipe")
     vision = mp.tasks.vision
     options = vision.HandLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_buffer=model),
@@ -391,7 +416,7 @@ def open_hand_landmarker(assets: Path | None) -> Iterator[Recognize]:
 
 
 def encode_preview(bgr: Any, label: str, limit: int) -> bytes:
-    cv = import_module("cv2")
+    cv = _import_native("cv2")
     # The raw array is shared read-only with recognition. Draw only on the mirrored copy.
     preview = cv.flip(bgr, 1)
     cv.rectangle(preview, (0, HEIGHT - 40), (WIDTH, HEIGHT), (23, 27, 31), -1)

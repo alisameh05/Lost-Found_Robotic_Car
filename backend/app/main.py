@@ -63,6 +63,7 @@ from .webcam import (
     open_hand_landmarker,
     open_windows_camera,
     resolve_default_windows_camera,
+    warmup_native_imports,
 )
 
 PAGE_ERRORS = {
@@ -157,7 +158,12 @@ def create_app(
         owner: AbstractContextManager[None] = nullcontext() if held_owner else own_data_root(config.data_root)
         with owner:
             # Device acquisition and observation age use a shared high-resolution host clock.
-            clock = perf_counter if device and (device.camera or device.proximity_minimum is not None) else monotonic
+            clock = (
+                perf_counter
+                if (device and (device.camera or device.proximity_minimum is not None))
+                or (ble_terminal and (config.robot_camera_url is not None or robot_camera is not None))
+                else monotonic
+            )
             runtime = RecordsRuntime(storage or RecordsStorage(config.data_root, monotonic=clock))
             if capability is not None:
                 runtime.capability = capability
@@ -220,6 +226,8 @@ def create_app(
                                 cached_webcam_path = None
                             raise
 
+                    if webcam is None:
+                        warmup_native_imports()
                     realtime.webcam = webcam or Webcam(
                         profile,
                         open_webcam,

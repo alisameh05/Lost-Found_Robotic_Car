@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Lost and Found API v1",
-  "$comment": "{\"path\":\"backend/contracts/v1\",\"version\":\"1.1\",\"sha256\":\"ae17c0f7ffd94cca96f12982249dd8c58a3f575f022aa70be40f86954f7d59d9\"}",
+  "$comment": "{\"path\":\"backend/contracts/v1\",\"version\":\"1.1\",\"sha256\":\"73a5b737a77b94e5c30060594e339fd9fc40e3b878aad92f0ae4c3bf3ba1ad5d\"}",
   "$defs": {
     "Id": {
       "type": "string",
@@ -2347,6 +2347,87 @@
         }
       }
     },
+    "AiObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frame_id",
+        "capture_sequence",
+        "box",
+        "confidence",
+        "state"
+      ],
+      "properties": {
+        "frame_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "capture_sequence": {
+          "$ref": "#/$defs/Counter"
+        },
+        "box": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rect"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confidence": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "enum": [
+            "searching",
+            "candidate",
+            "suppressed"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "searching"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "box": {
+                "type": "null"
+              },
+              "confidence": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "box": {
+                "$ref": "#/$defs/Rect"
+              },
+              "confidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          }
+        }
+      ]
+    },
     "FrameMetadata": {
       "type": "object",
       "additionalProperties": false,
@@ -2407,6 +2488,16 @@
         },
         "source_clock_epoch": {
           "$ref": "#/$defs/Id"
+        },
+        "ai_observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },

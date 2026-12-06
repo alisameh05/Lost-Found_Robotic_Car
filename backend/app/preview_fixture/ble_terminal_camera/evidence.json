@@ -1,7 +1,7 @@
 {
   "version": 1,
   "kind": "Fixture",
-  "robot_video": "Live local HTTP/MJPEG ESP32-CAM frames ingested from LAF_ROBOT_CAMERA_URL with bounded timeouts and new monotonic acquisition IDs; does not establish SM-2 or SM-4 qualification",
+  "robot_video": "Live local HTTP/MJPEG 640x480 hardware-JPEG ESP32-CAM frames ingested from LAF_ROBOT_CAMERA_URL with /clock round-trip synchronization, per-frame X-LAF-Boot-Id/Seq/Us metadata, and conservative capture_age_bound_ms (clock bounds calibrated from 2026-12-06 Wi-Fi /clock HTTP RTT 29.7-134.7 ms, connect+HTTP max 285.1 ms, and 50-frame SM-4 camera-to-display bound max 284.13 ms); profile remains non-qualified Fixture",
   "commands": "Unqualified Serial Bluetooth Terminal ASCII commands (F/B/L/R/S) over Windows HC-05 BLE GATT FFE0/FFE1; does not establish SM-2 qualification",
   "proximity": "Unqualified HC-SR04 ultrasonic advisory telemetry (D12 trigger, D13 echo) framed as ASCII \\nD:<mm>\\n / \\nD:ERR\\n over Windows HC-05 BLE GATT FFE0/FFE1; strictly advisory and does not establish SM-2 qualification",
   "matching": "Pinned local YOLOE when LAF_YOLOE_ASSETS is configured",

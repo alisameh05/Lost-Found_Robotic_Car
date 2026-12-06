@@ -132,3 +132,40 @@ def test_approved_models_and_route_catalogue_match_the_backend_exports(tmp_path:
         {"name": "metadata", "encoding": "UTF-8 JSON", "length_from": "metadata_length"},
         {"name": "image", "encoding": "JPEG", "length_from": "remaining_message_bytes"},
     ]
+
+
+def test_frame_metadata_ai_observation_contract() -> None:
+    definitions = read_contract("schemas.json")
+    assert "AiObservation" in definitions["$defs"]
+    validator = Draft202012Validator({"$defs": definitions["$defs"], "$ref": "#/$defs/FrameMetadata"})
+    base = {
+        "protocol_version": 1, "source": "robot", "stream_epoch": "stream_1", "capture_seq": 1,
+        "frame_id": "frame_1", "width": 640, "height": 480, "received_at_ms": 1794560500000,
+        "capture_age_bound_ms": 10, "source_capture_us": 1000, "source_clock_epoch": "clock_1",
+    }
+    assert validator.is_valid(base)
+    assert validator.is_valid({**base, "ai_observation": None})
+    assert validator.is_valid({**base, "ai_observation": {
+        "frame_id": "frame_1", "capture_sequence": 1, "box": None, "confidence": None, "state": "searching",
+    }})
+    assert validator.is_valid({**base, "ai_observation": {
+        "frame_id": "frame_1", "capture_sequence": 1,
+        "box": {"x": 10, "y": 20, "width": 30, "height": 40}, "confidence": 0.85, "state": "candidate",
+    }})
+    assert validator.is_valid({**base, "ai_observation": {
+        "frame_id": "frame_1", "capture_sequence": 1,
+        "box": {"x": 0, "y": 0, "width": 1, "height": 1}, "confidence": 1.0, "state": "suppressed",
+    }})
+    invalid_observations = [
+        {"frame_id": "frame_1", "capture_sequence": 1, "box": {"x": 0, "y": 0, "width": 1, "height": 1},
+         "confidence": 0.5, "state": "searching"},
+        {"frame_id": "frame_1", "capture_sequence": 1, "box": None, "confidence": None, "state": "candidate"},
+        {"frame_id": "frame_1", "capture_sequence": 1, "box": None, "confidence": 0.5, "state": "suppressed"},
+        {"frame_id": "frame_1", "capture_sequence": 1, "box": {"x": 0, "y": 0, "width": 1, "height": 1},
+         "confidence": 1.1, "state": "candidate"},
+        {"frame_id": "frame_1", "capture_sequence": 1, "box": {"x": 0, "y": 0, "width": 1, "height": 1},
+         "confidence": -0.1, "state": "candidate"},
+        {"frame_id": "frame_1", "capture_sequence": 1, "box": None, "confidence": None, "state": "searching", "extra": 1},
+    ]
+    for obs in invalid_observations:
+        assert not validator.is_valid({**base, "ai_observation": obs}), obs

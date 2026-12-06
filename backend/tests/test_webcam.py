@@ -5,7 +5,7 @@ from io import BytesIO
 from os import environ
 from pathlib import Path
 from queue import Queue
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
@@ -33,10 +33,13 @@ from backend.app.webcam import (
 from backend.tests.test_gestures import hand
 from backend.tests.test_realtime import (
     Loopback,
+    WorkspaceDriver,
     arm,
     assert_stopped,
+    auth,
     driving_search,
     frame,
+    ready_search,
     recover_workspace,
     search_action,
     service,
@@ -513,6 +516,59 @@ def test_single_slow_midstream_frame_preserves_epoch_while_sustained_stalls_rota
         adapter.close()
 
 
+def test_slow_streak_reopen_waits_for_retry_seconds_and_wakes_on_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition is not None
+    monkeypatch.setattr("backend.app.webcam.RETRY_SECONDS", 0.2)
+    now = 1.0
+    read_queue: Queue[tuple[float, object]] = Queue()
+    open_count = 0
+    released = Event()
+    reopened = Event()
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        nonlocal open_count
+        open_count += 1
+        if open_count == 2:
+            reopened.set()
+
+        def read() -> object:
+            nonlocal now
+            delta, payload = read_queue.get(timeout=1.0)
+            now += delta
+            return payload
+
+        try:
+            yield read
+        finally:
+            if open_count == 1:
+                released.set()
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        yield lambda _bgr: Pose("No hand detected")
+
+    adapter = Webcam(composition.profile, camera, recognizer, lambda _b, _l, _lim: b"jpg", lambda: now)
+    adapter.start()
+    try:
+        read_queue.put((0.03, object()))
+        deadline = monotonic() + 1.0
+        while not adapter.recognition_ready() and monotonic() < deadline:
+            sleep(0.005)
+        for _ in range(MAX_CONSECUTIVE_SLOW_FRAMES):
+            read_queue.put((0.30, object()))
+        assert released.wait(1.0)
+        assert not reopened.wait(0.08)
+        assert open_count == 1
+        read_queue.put((0.03, object()))
+        assert reopened.wait(1.0)
+        assert open_count == 2
+    finally:
+        read_queue.put((0.01, object()))
+        adapter.close()
+
+
 def test_open_windows_camera_sets_buffersize_and_retries_transient_empty_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -586,3 +642,326 @@ def test_ble_terminal_profiles_relax_webcam_deadline_while_preserving_other_prof
         sim = load_simulation(strict_name)
         assert sim is not None
         assert sim.profile.bound("input_sample_deadline_ms") == 240
+
+
+def test_faster_capture_than_recognition_stabilizes_holds_and_stops_without_starvation() -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition is not None
+    hands: tuple[Hand, ...] = (hand(0),)
+    labels: list[str] = []
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        def read() -> tuple[Hand, ...]:
+            sleep(0.030)
+            return hands
+
+        yield read
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        def recognize(sample: tuple[Hand, ...]) -> Pose:
+            sleep(0.055)
+            return classify(sample, 640, 480)
+
+        yield recognize
+
+    def encode(_bgr: object, label: str, _limit: int) -> bytes:
+        labels.append(label)
+        return b"jpg"
+
+    scope = InputScope("boot", "session", 1)
+    adapter = Webcam(composition.profile, camera, recognizer, encode)
+    adapter.observe(scope)
+    adapter.start()
+    try:
+        deadline = monotonic() + 1.5
+        neutral_seen = False
+        while monotonic() < deadline:
+            obs = adapter.observe(scope)
+            if obs.input and obs.input.intent == "neutral":
+                neutral_seen = True
+                break
+            sleep(0.015)
+        assert neutral_seen, f"Expected neutral under 33fps/18Hz overlap; labels={labels[-5:]}"
+
+        hands = (hand(1),)
+        deadline = monotonic() + 1.5
+        forward_seen = False
+        while monotonic() < deadline:
+            obs = adapter.observe(scope)
+            if obs.input and obs.input.intent == "forward":
+                forward_seen = True
+                break
+            sleep(0.015)
+        assert forward_seen, f"Expected forward under 33fps/18Hz overlap; labels={labels[-5:]}"
+
+        # Sustain hold across multiple overlapped capture frames without false invalid drops.
+        hold_until = monotonic() + 0.25
+        while monotonic() < hold_until:
+            obs = adapter.observe(scope)
+            assert obs.input is not None and obs.input.intent == "forward"
+            assert adapter.recognition_ready()
+            sleep(0.015)
+        assert "Gesture recognition unavailable" not in labels[-3:]
+
+        # Losing the hand still stops immediately.
+        hands = ()
+        deadline = monotonic() + 1.0
+        stopped = False
+        while monotonic() < deadline:
+            obs = adapter.observe(scope)
+            if obs.input and obs.input.intent == "invalid":
+                stopped = True
+                break
+            sleep(0.015)
+        assert stopped
+    finally:
+        adapter.close()
+
+
+def test_close_waits_for_camera_release_after_in_flight_read() -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition is not None
+    released = Event()
+    reading = Event()
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        def read() -> tuple[Hand, ...]:
+            reading.set()
+            sleep(0.28)
+            return (hand(0),)
+
+        try:
+            yield read
+        finally:
+            sleep(0.08)
+            released.set()
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        yield lambda sample: classify(sample, 640, 480)
+
+    adapter = Webcam(composition.profile, camera, recognizer, lambda _b, _l, _lim: b"jpg")
+    adapter.start()
+    try:
+        assert reading.wait(1.0)
+    finally:
+        adapter.close()
+    assert released.is_set()
+
+
+def test_readiness_and_can_start_gestures_follow_camera_loss_and_recovery_without_restart(
+    tmp_path: Path,
+) -> None:
+    replay = WebcamReplay()
+    camera_available = False
+    open_calls = 0
+
+    @contextmanager
+    def toggleable_camera() -> Iterator[ReadFrame]:
+        nonlocal open_calls
+        open_calls += 1
+        if not camera_available:
+            raise OSError("Camera unplugged or busy")
+
+        def read() -> tuple[Hand, ...]:
+            sleep(0.033)
+            if not camera_available:
+                raise OSError("Camera disconnected mid-stream")
+            return replay.hands
+
+        yield read
+
+    lease: dict[str, object] = {}
+    with service(
+        tmp_path,
+        local_gestures=True,
+        webcam_factory=lambda p, clock: Webcam(p, toggleable_camera, replay.recognizer, replay.encode, clock),
+    ) as laf, ready_search(laf, acquired=lease) as (owner, _start, events, video):
+        headers = auth(owner)
+        driver = WorkspaceDriver(owner, lease, events, video)
+        worker = Thread(target=driver.run, daemon=True)
+        observer = Thread(target=driver.observe_events, daemon=True)
+        worker.start()
+        observer.start()
+        try:
+            # 1. Start-up with camera missing/busy: Gestures blocked, Controller unaffected.
+            startup = wait_for(laf.http, "/snapshot", headers, lambda s: status(s, "RobotVideo") == "Ready"
+                               and status(s, "Controller") == "Ready")
+            assert status(startup, "Webcam") == "Unavailable"
+            assert not startup["readiness"]["can_start"]["Gestures"]
+            assert startup["readiness"]["can_start"]["Controller"]
+
+            # 2. Camera connects without restarting backend -> Webcam Ready and can_start.Gestures True.
+            camera_available = True
+            ready = wait_for(laf.http, "/snapshot", headers, lambda s: status(s, "Webcam") == "Ready"
+                             and s["readiness"]["can_start"]["Gestures"])
+            assert ready["readiness"]["can_start"]["Controller"]
+
+            # 3. Camera unplugged/busy mid-stream -> Webcam Unavailable, can_start.Gestures False, Controller True.
+            camera_available = False
+            lost = wait_for(laf.http, "/snapshot", headers, lambda s: status(s, "Webcam") == "Unavailable")
+            assert not lost["readiness"]["can_start"]["Gestures"]
+            assert lost["readiness"]["can_start"]["Controller"]
+
+            # 4. Camera returns without restart -> Webcam Ready and can_start.Gestures True again.
+            opens_before = open_calls
+            camera_available = True
+            recovered = wait_for(laf.http, "/snapshot", headers, lambda s: status(s, "Webcam") == "Ready"
+                                 and s["readiness"]["can_start"]["Gestures"])
+            assert open_calls > opens_before
+            assert recovered["readiness"]["can_start"]["Controller"]
+        finally:
+            driver.stop.set()
+            video.close()
+            worker.join(2)
+            observer.join(2)
+
+
+def test_intervening_neutral_preserves_motion_arming_while_invalid_and_stale_frames_stop() -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition is not None
+    hands: tuple[Hand, ...] = (hand(1),)
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        def read() -> tuple[Hand, ...]:
+            sleep(0.030)
+            return hands
+
+        yield read
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        def recognize(sample: tuple[Hand, ...]) -> Pose:
+            sleep(0.045)
+            return classify(sample, 640, 480)
+
+        yield recognize
+
+    scope = InputScope("boot", "session", 1)
+    adapter = Webcam(composition.profile, camera, recognizer, lambda _b, _l, _lim: b"jpg")
+    adapter.observe(scope)
+    adapter.start()
+    try:
+        # 1. Neutral followed by immediate transition to 1 finger without missing neutral step.
+        hands = (hand(0),)
+        deadline = monotonic() + 1.5
+        while monotonic() < deadline:
+            obs = adapter.observe(scope)
+            if obs.input and obs.input.intent == "neutral":
+                break
+            sleep(0.015)
+        assert obs.input is not None and obs.input.intent == "neutral"
+
+        # Transition 0 -> 1 -> 0 -> 1 before polling: an intervening neutral keeps neutral
+        # semantics ("neutral" rather than "invalid") while multi-hand stops immediately.
+        hands = (hand(1),)
+        deadline = monotonic() + 1.5
+        while monotonic() < deadline:
+            obs = adapter.observe(scope)
+            if obs.input and obs.input.intent == "forward":
+                break
+            sleep(0.015)
+        assert obs.input is not None and obs.input.intent == "forward"
+
+        # Multi-hand stops immediately.
+        hands = (hand(0), hand(1))
+        deadline = monotonic() + 1.0
+        while monotonic() < deadline:
+            obs = adapter.observe(scope)
+            if obs.input and obs.input.intent == "invalid":
+                break
+            sleep(0.015)
+        assert obs.input is not None and obs.input.intent == "invalid"
+    finally:
+        adapter.close()
+
+
+def test_neutral_interruption_before_settling_reports_neutral_instead_of_invalid() -> None:
+    composition = load_simulation("local-gestures-v1")
+    assert composition is not None
+    captures: Queue[AcquiredImage] = Queue()
+    recognized = Event()
+    count = 0
+
+    @contextmanager
+    def camera() -> Iterator[ReadFrame]:
+        def read() -> AcquiredImage:
+            return captures.get(timeout=1.0)
+
+        yield read
+
+    @contextmanager
+    def recognizer() -> Iterator[Recognize]:
+        def recognize(sample: tuple[Hand, ...]) -> Pose:
+            nonlocal count
+            count += 1
+            pose = classify(sample, 640, 480)
+            if count == 3:
+                recognized.set()
+            return pose
+
+        yield recognize
+
+    now = 1.0
+    scope = InputScope("boot", "session", 1)
+    adapter = Webcam(composition.profile, camera, recognizer, lambda _b, _l, _lim: b"jpg", lambda: now)
+    adapter.observe(scope)
+    adapter.start()
+    try:
+        for t, pose_hands in [(1.00, (hand(0),)), (1.07, (hand(0),)), (1.10, (hand(1),))]:
+            now = t
+            captures.put(AcquiredImage(t, pose_hands))
+            sleep(0.02)
+        assert recognized.wait(1.0)
+        sleep(0.02)
+        # Before polling observe(), neutral (at 1.07) was followed by settling (at 1.10).
+        # The queued interruption must preserve "neutral" rather than downgrading to "invalid".
+        obs = adapter.observe(scope)
+        assert obs.input is not None and obs.input.intent == "neutral"
+    finally:
+        captures.put(AcquiredImage(now, ()))
+        adapter.close()
+
+
+def test_native_imports_are_serialized_across_capture_and_recognizer_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    import backend.app.webcam as webcam_mod
+
+    active = 0
+    max_concurrent = 0
+    guard = threading.Lock()
+    both_entered = threading.Barrier(2, timeout=2.0)
+
+    def fake_import(name: str) -> object:
+        nonlocal active, max_concurrent
+        with guard:
+            active += 1
+            max_concurrent = max(max_concurrent, active)
+        sleep(0.03)
+        with guard:
+            active -= 1
+        return object()
+
+    monkeypatch.setattr(webcam_mod, "import_module", fake_import)
+
+    errors: list[BaseException] = []
+
+    def worker(name: str) -> None:
+        try:
+            both_entered.wait()
+            webcam_mod._import_native(name)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=("cv2",)), threading.Thread(target=worker, args=("mediapipe",))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.0)
+    assert not errors
+    assert max_concurrent == 1
