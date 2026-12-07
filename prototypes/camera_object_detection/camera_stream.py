@@ -29,7 +29,8 @@ EOI = b"\xff\xd9"
 MAX_JPEG_BYTES = 512 * 1024
 MAX_HEADER_BYTES = 2048
 READ_CHUNK = 64 * 1024
-CONNECT_TIMEOUT = 5.0
+CONNECT_TIMEOUT = 2.5  # LAN only; also bounds how long a stop waits on a pending connect
+READ_TIMEOUT = 10.0  # weak ESP32 Wi-Fi delivers bursts with multi-second gaps; stop() aborts reads anyway
 RECONNECT_MIN = 0.5
 RECONNECT_MAX = 5.0
 FRESH_SECONDS = 2.0
@@ -281,6 +282,9 @@ class CameraStream:
                     return
                 self._response = response
             self.connections += 1
+            sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            if isinstance(sock, socket.socket):
+                sock.settimeout(READ_TIMEOUT)
             boundary = parse_boundary(response.headers.get("Content-Type", ""))
             parser = MjpegParser(boundary)
             with self._lock:

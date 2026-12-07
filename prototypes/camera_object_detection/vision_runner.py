@@ -143,6 +143,7 @@ class YoloeEngine:
         self._device = device
         self._verify = verify
         self._lock = threading.RLock()
+        self._runtime_lock = threading.Lock()
         self._model: Predictor | None = None
         self._encoded = False
         self.spec: PromptSpec | None = None
@@ -155,7 +156,8 @@ class YoloeEngine:
 
     def ensure_runtime(self) -> None:
         """Import torch + Ultralytics offline (slow the first time) and pick the device."""
-        with self._lock:
+        # A separate lock: status() must stay responsive during the slow first import.
+        with self._runtime_lock:
             if self._load_model is not None and self._vp_predictor is not None and self._device:
                 self.runtime_state = "ready"
                 return

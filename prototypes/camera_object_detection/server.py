@@ -33,6 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,7 @@ TABS = ("vision", "gestures")
 MAX_JSON_BYTES = 12 * 1024 * 1024
 MAX_CAPTURE_BYTES = 2 * 1024 * 1024
 CAPTURE_TIMEOUT = 4.0
+SNAPSHOT_MAX_AGE = 5.0  # a weak ESP32-CAM link can deliver well under 1 fps
 STREAM_BOUNDARY = "frame"
 STREAM_KEEPALIVE_SECONDS = 1.0
 SSE_KEEPALIVE_SECONDS = 1.0
@@ -182,11 +184,17 @@ class Runtime:
     def snapshot(self) -> tuple[bytes, str]:
         """A live ESP32-CAM frame: the newest stream frame, else a fresh ``/capture``."""
         self.require_vision()
-        if self.camera.is_fresh(1.0):
+        frame = self.camera.latest()
+        if frame is not None and self.camera.is_fresh(SNAPSHOT_MAX_AGE):
+            return frame.jpeg, "stream"
+        try:
+            return self._capture(self.settings.camera_url if self.camera.url is None else self.camera.url), "capture"
+        except (ValueError, RuntimeError, OSError):
+            # Many ESP32-CAM builds serve /capture poorly while streaming; any stream frame beats none.
             frame = self.camera.latest()
-            if frame is not None:
-                return frame.jpeg, "stream"
-        return self._capture(self.settings.camera_url if self.camera.url is None else self.camera.url), "capture"
+            if frame is None:
+                raise
+            return frame.jpeg, "stream"
 
     def state(self) -> dict[str, Any]:
         webcam: dict[str, Any] = {"path": self.settings.webcam_path}
@@ -210,6 +218,20 @@ class Runtime:
             },
             "gestures": {**self.gestures.status(), "webcam": webcam},
         }
+
+
+_PLACEHOLDER: list[bytes] = []
+
+
+def placeholder_jpeg() -> bytes:
+    """A small dark 'waiting for camera' JPEG sent before the first real frame."""
+    if not _PLACEHOLDER:
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (320, 240), (5, 8, 12)).save(buf, "JPEG", quality=60)
+        _PLACEHOLDER.append(buf.getvalue())
+    return _PLACEHOLDER[0]
 
 
 def _safe_capture_url(url: str) -> str | None:
@@ -291,24 +313,32 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
+
+        def write_part(jpeg: bytes) -> None:
+            self.wfile.write(
+                f"--{STREAM_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode()
+                + jpeg + b"\r\n",
+            )
+            self.wfile.flush()
+
         last = 0
-        last_write = time.monotonic()
+        shown = placeholder_jpeg()
         try:
+            # Browsers mark an <img> broken when a multipart stream starts without a part, so a
+            # valid placeholder goes first; while idle the last image is repeated as a keep-alive
+            # (which also raises OSError once the browser has gone away).
+            write_part(shown)
+            last_write = time.monotonic()
             while not self.runtime.stopping.is_set():
                 item = next_frame(last)
                 if item is None:
                     time.sleep(0.02)
                     if time.monotonic() - last_write >= STREAM_KEEPALIVE_SECONDS:
-                        self.wfile.write(b"\r\n")  # raises OSError once the browser has gone away
-                        self.wfile.flush()
+                        write_part(shown)
                         last_write = time.monotonic()
                     continue
-                last, jpeg = item
-                self.wfile.write(
-                    f"--{STREAM_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode()
-                    + jpeg + b"\r\n",
-                )
-                self.wfile.flush()
+                last, shown = item
+                write_part(shown)
                 last_write = time.monotonic()
         except OSError:
             return

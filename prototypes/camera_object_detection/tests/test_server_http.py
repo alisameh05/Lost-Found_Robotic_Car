@@ -216,6 +216,19 @@ def test_snapshot_prefers_the_live_stream_frame_and_falls_back_to_capture():
     assert rt.snapshot() == (b"\xff\xd8live\xff\xd9", "stream")
 
 
+def test_snapshot_falls_back_to_an_older_stream_frame_when_capture_fails():
+    def failing(url):
+        raise OSError("timed out")
+
+    rt, _ = make_runtime(capture=failing)
+    rt.activate("vision")
+    with pytest.raises(OSError):
+        rt.snapshot()  # nothing at all to return
+    rt.camera.frame = SimpleNamespace(jpeg=b"\xff\xd8old\xff\xd9", seq=9)
+    rt.camera.is_fresh = lambda max_age=2.0: False
+    assert rt.snapshot() == (b"\xff\xd8old\xff\xd9", "stream")
+
+
 def test_fetch_capture_validates_the_lan_url_and_jpeg(monkeypatch):
     monkeypatch.setattr("lan.socket.getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("192.168.1.152", 80))])
     seen = []
@@ -400,6 +413,21 @@ def test_idle_stream_handler_exits_after_the_browser_disconnects(live, monkeypat
     while time.monotonic() < deadline and request_threads() > baseline:
         time.sleep(0.05)
     assert request_threads() == baseline
+
+
+def test_stream_starts_with_a_valid_placeholder_part_before_the_first_frame(live):
+    port, rt, _ = live
+    rt.activate("gestures")  # no preview yet
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock.sendall(f"GET /stream/webcam HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+    buf = b""
+    deadline = time.monotonic() + 5
+    while b"\xff\xd9\r\n" not in buf and time.monotonic() < deadline:
+        buf += sock.recv(65536)
+    sock.close()
+    body = buf.split(b"\r\n\r\n", 1)[1]
+    assert body.startswith(b"--frame\r\nContent-Type: image/jpeg\r\n")
+    assert server.placeholder_jpeg() in body
 
 
 def test_robot_stream_serves_frames_only_while_tab_one_is_active(live):

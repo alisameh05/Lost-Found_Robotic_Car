@@ -223,7 +223,11 @@
       setStream($("robotImg"), tab === "vision" ? "/stream/robot" : null);
       setStream($("webcamImg"), tab === "gestures" ? "/stream/webcam" : null);
     }
-    function setStream(img, path) { if (path) img.src = path + "?t=" + Date.now(); else img.removeAttribute("src"); }
+    function setStream(img, path) { img.dataset.stream = path || ""; if (path) img.src = path + "?t=" + Date.now(); else img.removeAttribute("src"); }
+    for (const img of [$("robotImg"), $("webcamImg")]) {
+      // A dropped stream (server restart, network hiccup) reconnects while its tab is active.
+      img.onerror = () => { const path = img.dataset.stream; if (path) setTimeout(() => { if (img.dataset.stream === path) setStream(img, path); }, 1000); };
+    }
     async function switchTab(tab) {
       if (ui.switching || ui.tab === tab) return;
       ui.switching = true;
