@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>PROTOTYPE — Lost &amp; Found photo search + gesture drive</title>
+  <title>PROTOTYPE — ESP32-CAM detection + gesture signals</title>
   <style>
     :root {
       --bg: #0b1017; --panel: #121a24; --panel-2: #182230; --border: #263447;
@@ -18,13 +18,20 @@
       padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--border); }
     h1 { font-size: 17px; margin: 0; }
     h2 { font-size: 14px; margin: 0 0 10px; }
+    .tabs { display: flex; gap: 6px; }
+    .tab { font: inherit; font-size: 13px; font-weight: 600; color: var(--muted); background: var(--panel-2);
+      border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+    .tab.active { color: var(--text); background: #0c4a6e; border-color: #0369a1; }
+    .tab:disabled { opacity: .6; cursor: wait; }
     .pills { display: flex; flex-wrap: wrap; gap: 6px; }
     .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
     .pill.ok { color: var(--ok); border-color: rgba(34,197,94,.45); }
     .pill.warn { color: var(--warn); border-color: rgba(245,158,11,.45); }
     .pill.err { color: var(--err); border-color: rgba(239,68,68,.45); }
-    main { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 14px; padding: 14px 20px; }
-    @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+    main { padding: 14px 20px; }
+    .panel { display: none; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 14px; }
+    .panel.active { display: grid; }
+    @media (max-width: 1000px) { .panel.active { grid-template-columns: 1fr; } }
     .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
     .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
     .row label { font-size: 12px; color: var(--muted); }
@@ -32,267 +39,336 @@
       border: 1px solid var(--border); border-radius: 7px; padding: 6px 12px; }
     button { cursor: pointer; }
     button:disabled { opacity: .45; cursor: not-allowed; }
-    button.primary { background: #0c4a6e; border-color: #0369a1; }
-    button.success { background: #14532d; border-color: #15803d; }
-    button.danger { background: #7f1d1d; border-color: #b91c1c; }
-    #estopBtn { background: #b91c1c; border-color: #ef4444; font-weight: 800; font-size: 15px; letter-spacing: .04em; padding: 10px 22px; }
-    .view { position: relative; background: #05080c; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); }
-    .view img { display: block; width: 100%; height: auto; min-height: 140px; }
+    button.primary, label.primary { background: #0c4a6e; border-color: #0369a1; }
+    .view { position: relative; background: #05080c; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); min-height: 160px; }
+    .view img { display: block; width: 100%; height: auto; min-height: 160px; }
     .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .view .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; text-align: center; padding: 12px; }
     .muted { color: var(--muted); font-size: 12px; }
-    .big { font-size: 20px; font-weight: 700; }
+    .stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+    .stat { background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; }
+    .stat b { display: block; font-size: 18px; }
+    .stat span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    @media (max-width: 700px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
     .kv span:nth-child(odd) { color: var(--muted); }
-    #refCanvas { width: 100%; max-width: 420px; background: #070b11; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; touch-action: none; }
-    .guide { font-size: 13px; display: grid; grid-template-columns: repeat(5, auto); gap: 4px 14px; justify-content: start; }
-    .log { font-family: Consolas, monospace; font-size: 13px; color: var(--accent); min-height: 20px; }
-    #modal { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; align-items: center; justify-content: center; z-index: 10; }
-    #modal.open { display: flex; }
-    #modal .box { background: var(--panel); border: 2px solid var(--warn); border-radius: 12px; padding: 18px; width: min(560px, 94vw); max-height: 94vh; overflow: auto; }
-    #modal img { width: 100%; max-height: 52vh; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); margin: 8px 0; background: #05080c; }
-    .found { border-color: var(--ok); }
-    a { color: var(--accent); }
+    #refCanvas { width: 100%; background: #070b11; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; touch-action: none; }
+    input[type=range] { width: 160px; }
+    .dets { font-family: Consolas, monospace; font-size: 12px; color: var(--accent); max-height: 120px; overflow: auto; }
+    .signals { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+    .sig { border: 2px solid var(--border); border-radius: 12px; background: var(--panel-2); padding: 14px 6px; text-align: center; transition: all .12s; }
+    .sig b { display: block; font-size: 40px; line-height: 1; }
+    .sig span { font-size: 12px; color: var(--muted); }
+    .sig.on { border-color: var(--ok); background: rgba(34,197,94,.18); box-shadow: 0 0 18px rgba(34,197,94,.35); }
+    .sig.stop.on { border-color: var(--err); background: rgba(239,68,68,.16); box-shadow: 0 0 18px rgba(239,68,68,.3); }
+    .sig.stop b { font-size: 22px; padding: 9px 0; }
+    .now { font-size: 22px; font-weight: 700; margin: 10px 0 2px; }
+    .log { font-family: Consolas, monospace; font-size: 12px; max-height: 300px; overflow: auto; background: #070b11;
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; }
+    .log div { padding: 1px 0; white-space: nowrap; }
+    .log .s0 { color: var(--err); } .log .sN { color: var(--ok); }
   </style>
 </head>
 <body>
   <div class="banner" id="banner">PROTOTYPE — unqualified Fixture (no device or SM-2 qualification claimed)</div>
   <header>
-    <h1>Photo search + gesture drive</h1>
+    <h1>Offline hardware prototype</h1>
+    <div class="tabs" role="tablist">
+      <button class="tab" id="tabVision" data-tab="vision" role="tab" type="button">1 · ESP32-CAM + YOLOE</button>
+      <button class="tab" id="tabGestures" data-tab="gestures" role="tab" type="button">2 · Webcam gesture signals</button>
+    </div>
     <div class="pills">
-      <span class="pill" id="pillSearch">search: …</span>
-      <span class="pill" id="pillCar">car: …</span>
-      <span class="pill" id="pillCamera">camera: …</span>
-      <span class="pill" id="pillGesture">gestures: …</span>
-      <span class="pill" id="pillEngine">engine: …</span>
+      <span class="pill" id="pillTab">tab: …</span>
+      <span class="pill" id="pillOffline">offline: …</span>
+      <span class="pill" id="pillAssets">assets: …</span>
     </div>
   </header>
 
   <main>
-    <div>
-      <section class="card">
-        <h2>Robot camera (ESP32-CAM) with live match box</h2>
-        <div class="view"><img id="robotImg" alt="Robot camera stream" /><canvas id="overlay"></canvas></div>
-        <div class="row">
-          <button id="startBtn" class="success" type="button">Start search</button>
-          <button id="pauseBtn" type="button">Pause</button>
-          <button id="resumeBtn" type="button">Resume</button>
-          <button id="stopBtn" type="button">End search</button>
-          <button id="estopBtn" type="button" title="Space bar">EMERGENCY STOP</button>
-        </div>
-        <div class="row">
-          <label for="camUrl">Camera URL</label>
-          <input id="camUrl" type="url" value="http://192.168.1.152" style="min-width: 240px;" />
-          <button id="camBtn" type="button">Connect</button>
-          <span class="muted" id="camMsg"></span>
-        </div>
-        <div class="muted" id="searchMsg">Set a reference photo and box, then start the search. Driving works only while a search is running.</div>
-      </section>
-
-      <section class="card">
-        <h2>Reference photo of the lost item</h2>
-        <div class="row">
-          <button id="useRobotBtn" class="primary" type="button">Use current robot frame</button>
-          <label class="primary" style="cursor:pointer; padding: 6px 12px; border: 1px solid var(--border); border-radius: 7px;">
-            Upload photo<input id="uploadInput" type="file" accept="image/jpeg,image/png" style="display:none;" />
-          </label>
-          <button id="centerBtn" type="button">Center box</button>
-        </div>
-        <canvas id="refCanvas" width="320" height="240"></canvas>
-        <div class="row">
-          <label for="modelSelect">Model</label>
-          <select id="modelSelect"></select>
-          <label for="labelInput">Label</label>
-          <input id="labelInput" type="text" value="target" style="max-width: 130px;" />
-          <button id="setPromptBtn" class="primary" type="button" disabled>Set target</button>
-          <button id="clearPromptBtn" type="button">Clear target</button>
-        </div>
-        <div class="muted" id="refMsg">Upload a photo, drag a tight box around the object, then press “Set target”.</div>
-      </section>
-    </div>
-
-    <div>
-      <section class="card">
-        <h2>Laptop webcam (gesture input, mirrored)</h2>
-        <div class="view"><img id="webcamImg" alt="Webcam gesture preview" /></div>
-        <div class="row"><span class="big" id="gestureLabel">…</span></div>
-        <div class="kv">
-          <span>Intent</span><span id="gIntent">–</span>
-          <span>Permission</span><span id="gPermission">–</span>
-          <span>Driving</span><span id="gAllowed">–</span>
-          <span>Problem</span><span id="gError">–</span>
-        </div>
-        <div class="guide" style="margin-top:10px;">
-          <b>0</b><b>1</b><b>2</b><b>3</b><b>4</b>
-          <span>stop</span><span>forward</span><span>backward</span><span>left</span><span>right</span>
-        </div>
-        <div class="muted" style="margin-top:6px;">Show 0 first, then hold a gesture. 5 fingers, no hand or two hands stop the car.</div>
-      </section>
-
-      <section class="card">
-        <h2>Car link</h2>
-        <div class="kv">
-          <span>Mode</span><span id="carMode">–</span>
-          <span>Link</span><span id="carReady">–</span>
-          <span>Output</span><span id="carOutput">–</span>
-          <span>Distance</span><span id="carProx">–</span>
-          <span>Search</span><span id="searchDetail">–</span>
-          <span>Detector</span><span id="detDetail">–</span>
-        </div>
-        <div class="log" id="carLog"></div>
-      </section>
-
-      <section class="card" id="foundCard" style="display:none;">
-        <h2>Found</h2>
-        <div id="foundMsg"></div>
-        <div class="row"><a id="evidenceLink" href="/api/evidence.jpg" download="evidence.jpg">Download evidence image</a></div>
-      </section>
-    </div>
-  </main>
-
-  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-    <div class="box">
-      <h2 id="modalTitle">Possible match — car stopped</h2>
-      <div class="muted" id="modalScore"></div>
-      <img id="evidenceImg" alt="Candidate match evidence" />
-      <div class="row">
-        <button id="confirmBtn" class="success" type="button">Confirm: this is it (Found)</button>
-        <button id="rejectBtn" class="danger" type="button">Reject: keep searching</button>
+    <!-- Tab 1: ESP32-CAM (OV2640) + local YOLOE visual prompt -->
+    <section class="panel" id="panelVision" role="tabpanel">
+      <div>
+        <section class="card">
+          <h2>ESP32-CAM (OV2640) live stream with detections</h2>
+          <div class="view">
+            <img id="robotImg" alt="ESP32-CAM stream" />
+            <canvas id="overlay"></canvas>
+            <div class="empty" id="robotEmpty">Waiting for the ESP32-CAM stream…</div>
+          </div>
+          <div class="stats">
+            <div class="stat"><span>Camera FPS</span><b id="stCamFps">–</b></div>
+            <div class="stat"><span>Inference FPS</span><b id="stInfFps">–</b></div>
+            <div class="stat"><span>Latency</span><b id="stLatency">–</b></div>
+            <div class="stat"><span>Device</span><b id="stDevice">–</b></div>
+            <div class="stat"><span>Detections</span><b id="stDets">–</b></div>
+          </div>
+          <div class="row">
+            <label for="camUrl">Camera URL</label>
+            <input id="camUrl" type="url" value="http://192.168.1.152" style="min-width: 240px;" />
+            <button id="camBtn" type="button">Connect</button>
+            <span class="muted" id="camMsg"></span>
+          </div>
+          <div class="muted" id="visionMsg"></div>
+          <div class="dets" id="detList"></div>
+        </section>
       </div>
-    </div>
-  </div>
+      <div>
+        <section class="card">
+          <h2>Reference photo + ROI visual prompt</h2>
+          <div class="row">
+            <button id="grabBtn" class="primary" type="button">Grab ESP32-CAM frame</button>
+            <label class="primary" style="cursor:pointer; padding: 6px 12px; border: 1px solid #0369a1; border-radius: 7px; font-size: 13px;">
+              Upload photo<input id="uploadInput" type="file" accept="image/jpeg,image/png" style="display:none;" />
+            </label>
+            <button id="centerBtn" type="button">Center box</button>
+          </div>
+          <canvas id="refCanvas" width="320" height="240"></canvas>
+          <div class="row">
+            <label for="modelSelect">Model</label>
+            <select id="modelSelect"></select>
+            <label for="labelInput">Label</label>
+            <input id="labelInput" type="text" value="target" maxlength="40" style="max-width: 130px;" />
+          </div>
+          <div class="row">
+            <label for="confRange">Confidence ≥</label>
+            <input id="confRange" type="range" min="0.05" max="0.95" step="0.01" value="0.25" />
+            <b id="confValue">0.25</b>
+          </div>
+          <div class="row">
+            <button id="setTargetBtn" class="primary" type="button" disabled>Set Target</button>
+            <button id="clearTargetBtn" type="button">Clear Target</button>
+          </div>
+          <div class="muted" id="refMsg">Grab a frame or upload a photo, drag a tight box around the object, then press “Set Target”.</div>
+        </section>
+        <section class="card">
+          <h2>Detector</h2>
+          <div class="kv">
+            <span>Runtime</span><span id="vRuntime">–</span>
+            <span>Target</span><span id="vTarget">–</span>
+            <span>Runner</span><span id="vRunner">–</span>
+            <span>Stream</span><span id="vStream">–</span>
+            <span>Capture</span><span id="vCapture">–</span>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Tab 2: laptop webcam + hand gesture signals -->
+    <section class="panel" id="panelGestures" role="tabpanel">
+      <div>
+        <section class="card">
+          <h2>Laptop webcam (mirrored preview)</h2>
+          <div class="view">
+            <img id="webcamImg" alt="Mirrored webcam preview" />
+            <div class="empty" id="webcamEmpty">Opening the DirectShow webcam…</div>
+          </div>
+          <div class="stats" style="grid-template-columns: repeat(3, minmax(0, 1fr));">
+            <div class="stat"><span>Capture FPS</span><b id="gCapFps">–</b></div>
+            <div class="stat"><span>Recognition FPS</span><b id="gRecFps">–</b></div>
+            <div class="stat"><span>Fingers</span><b id="gFingers">–</b></div>
+          </div>
+          <div class="kv" style="margin-top:10px;">
+            <span>Pose</span><span id="gLabel">–</span>
+            <span>Webcam</span><span id="gWebcam">–</span>
+            <span>Recognizer</span><span id="gRecognizer">–</span>
+            <span>Problem</span><span id="gError">–</span>
+          </div>
+        </section>
+      </div>
+      <div>
+        <section class="card">
+          <h2>Signal</h2>
+          <div class="signals" id="signals">
+            <div class="sig" data-signal="1"><b>1</b><span>forward</span></div>
+            <div class="sig" data-signal="2"><b>2</b><span>backward</span></div>
+            <div class="sig" data-signal="3"><b>3</b><span>left</span></div>
+            <div class="sig" data-signal="4"><b>4</b><span>right</span></div>
+            <div class="sig stop" data-signal="0"><b>STOP</b><span>idle · 0</span></div>
+          </div>
+          <div class="now" id="signalNow">STOP / IDLE</div>
+          <div class="muted">Hold 1–4 fingers to emit signal 1–4. Fist, 5 fingers, no hand, two hands or an unclear pose = 0 / STOP. Signals stay in this page: nothing is sent over BLE or Serial.</div>
+        </section>
+        <section class="card">
+          <div class="row" style="justify-content: space-between; margin-top: 0;">
+            <h2 style="margin:0;">Signal event log <span class="muted" id="sseState">(connecting)</span></h2>
+            <button id="clearLogBtn" type="button">Clear</button>
+          </div>
+          <div class="log" id="eventLog"></div>
+        </section>
+      </div>
+    </section>
+  </main>
 
   <script>
     const $ = (id) => document.getElementById(id);
-    const ui = { roi: null, refImg: null, refDataUrl: null, dragging: false, start: null, lastState: null, streams: false, evidenceKey: "" };
+    const ui = { tab: null, switching: false, roi: null, refImg: null, refDataUrl: null, dragging: false, start: null,
+                 status: null, modelsLoaded: false, confDirty: 0 };
 
     function pill(el, text, cls) { el.textContent = text; el.className = "pill" + (cls ? " " + cls : ""); }
     async function post(path, body) {
-      const resp = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : "{}" });
+      const resp = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
       let data = {}; try { data = await resp.json(); } catch (_) {}
       if (!resp.ok) throw new Error(data.error || resp.statusText);
       return data;
     }
-    async function act(path, msgEl) {
-      try { await post(path); } catch (e) { (msgEl || $("searchMsg")).textContent = e.message; }
-      poll();
-    }
 
-    // ---- state polling --------------------------------------------------------------------
+    // ---- tabs ------------------------------------------------------------------------------
+    function showTab(tab) {
+      if (ui.tab === tab) return;
+      ui.tab = tab;
+      for (const b of document.querySelectorAll(".tab")) b.classList.toggle("active", b.dataset.tab === tab);
+      $("panelVision").classList.toggle("active", tab === "vision");
+      $("panelGestures").classList.toggle("active", tab === "gestures");
+      // Only the active tab holds a stream connection.
+      setStream($("robotImg"), tab === "vision" ? "/stream/robot" : null);
+      setStream($("webcamImg"), tab === "gestures" ? "/stream/webcam" : null);
+    }
+    function setStream(img, path) { if (path) img.src = path + "?t=" + Date.now(); else img.removeAttribute("src"); }
+    async function switchTab(tab) {
+      if (ui.switching || ui.tab === tab) return;
+      ui.switching = true;
+      for (const b of document.querySelectorAll(".tab")) b.disabled = true;
+      pill($("pillTab"), "switching… (releasing the other camera)", "warn");
+      setStream($("robotImg"), null); setStream($("webcamImg"), null);
+      try {
+        const r = await post("/api/tab", { tab });
+        ui.tab = null; showTab(r.active_tab); render(r.status);
+      } catch (e) { pill($("pillTab"), "switch failed: " + e.message, "err"); ui.tab = null; poll(); }
+      finally { ui.switching = false; for (const b of document.querySelectorAll(".tab")) b.disabled = false; }
+    }
+    for (const b of document.querySelectorAll(".tab")) b.onclick = () => switchTab(b.dataset.tab);
+
+    // ---- status ----------------------------------------------------------------------------
     async function poll() {
       try {
-        const resp = await fetch("/api/state", { cache: "no-store" });
+        const resp = await fetch("/api/status", { cache: "no-store" });
         if (!resp.ok) throw new Error(resp.statusText);
         render(await resp.json());
-      } catch (e) {
-        pill($("pillSearch"), "server unreachable", "err");
-      }
+      } catch (e) { pill($("pillTab"), "server unreachable", "err"); }
     }
 
     function render(s) {
-      ui.lastState = s;
-      const st = s.search.state;
-      pill($("pillSearch"), "search: " + st, st === "searching" ? "ok" : st === "candidate" ? "warn" : st === "found" ? "ok" : "");
-      const car = s.car;
-      pill($("pillCar"), "car: " + car.mode + (car.ready ? " ready" : " not ready"), car.ready ? "ok" : "err");
-      pill($("pillCamera"), s.camera.connected ? `camera ${s.camera.fps} fps` : "camera: no stream", s.camera.connected ? "ok" : "err");
-      const g = s.gesture;
-      pill($("pillGesture"), g.ready ? "gestures: on" : "gestures: unavailable", g.ready ? "ok" : "err");
-      pill($("pillEngine"), s.engine.prompt_set ? `target: ${s.engine.prompt_label}` : "no target set", s.engine.prompt_set ? "ok" : "warn");
-
-      $("gestureLabel").textContent = g.label;
-      $("gIntent").textContent = g.intent;
-      $("gPermission").textContent = g.permission;
-      $("gAllowed").textContent = g.driving_allowed ? "search running" : "off (start or resume the search)";
-      $("gError").textContent = g.error || "–";
-      $("carMode").textContent = car.mode === "simulated" ? "SIMULATED (no hardware)" : "HC-05 BLE terminal";
-      $("carReady").textContent = car.ready ? "ready" : (car.cause || "not ready");
-      $("carOutput").textContent = car.output || "stopped";
-      const prox = car.proximity;
-      $("carProx").textContent = prox ? (prox.distance_mm ? `${prox.distance_mm} mm (${prox.age_s}s ago)` : "no echo") : "–";
-      $("carLog").textContent = car.log ? "sent: " + car.log.map((e) => e.cmd).join(" ") : "";
-      $("searchDetail").textContent = `${st}; streak ${s.search.streak}/${s.search.consecutive_required}; rejected ${s.search.rejected}`;
-      const det = s.detection;
-      const last = det.last;
-      $("detDetail").textContent = det.error ? det.error : last ? `${last.detections.length} box(es), ${last.latency_ms} ms, ${det.frames_scanned} frames` : "idle";
-
-      $("startBtn").disabled = !s.engine.prompt_set || st === "candidate" || st === "searching";
-      $("pauseBtn").disabled = st !== "searching";
-      $("resumeBtn").disabled = st !== "paused";
-      $("stopBtn").disabled = st === "idle";
-      if (st === "searching") $("searchMsg").textContent = "Searching. Hold a finger gesture to drive; the car stops when a match appears.";
-      else if (st === "paused") $("searchMsg").textContent = "Paused. Resume, then show 0 fingers before driving.";
-      else if (st === "idle") $("searchMsg").textContent = "Set a reference photo and box, then start the search.";
-      if (s.drive_blocked) $("searchMsg").textContent = s.drive_blocked;
-
-      const modal = $("modal");
-      if (st === "candidate" && s.search.candidate) {
-        const key = JSON.stringify(s.search.candidate.box) + s.search.candidate.score;
-        if (ui.evidenceKey !== key) { ui.evidenceKey = key; $("evidenceImg").src = "/api/evidence.jpg?t=" + Date.now(); }
-        $("modalScore").textContent = `Match score ${s.search.candidate.score}. The car is stopped and gestures are frozen.`;
-        modal.classList.add("open");
-      } else { modal.classList.remove("open"); ui.evidenceKey = ""; }
-
-      const found = $("foundCard");
-      if (st === "found") {
-        found.style.display = "block"; found.classList.add("found");
-        $("foundMsg").textContent = `Operator confirmed: "${s.engine.prompt_label}" is Found (score ${s.search.candidate ? s.search.candidate.score : "–"}).`;
-      } else { found.style.display = "none"; }
-      drawOverlay(s);
+      ui.status = s;
+      if (!ui.switching && s.active_tab) showTab(s.active_tab);
+      pill($("pillTab"), s.switching ? "switching…" : "active: " + (s.active_tab === "vision" ? "Tab 1" : s.active_tab === "gestures" ? "Tab 2" : "none"), s.active_tab ? "ok" : "warn");
+      const off = s.offline.YOLO_OFFLINE === "true" && s.offline.YOLO_AUTOINSTALL === "false";
+      pill($("pillOffline"), off ? "offline: YOLO_OFFLINE / no autoinstall" : "offline flags missing", off ? "ok" : "err");
+      const bad = Object.values(s.assets).filter((a) => !a.ok);
+      pill($("pillAssets"), bad.length ? `assets: ${bad.length} failed` : "assets: SHA-256 verified", bad.length ? "err" : "ok");
+      if (!ui.modelsLoaded) loadModels(s);
+      if (s.active_tab === "vision") renderVision(s); else drawOverlay(null);
+      renderGestures(s.gestures);
     }
 
-    function drawOverlay(s) {
+    function loadModels(s) {
+      const sel = $("modelSelect");
+      sel.innerHTML = "";
+      for (const m of s.models) { const o = document.createElement("option"); o.value = m; o.textContent = m; if (m === s.default_model) o.selected = true; sel.appendChild(o); }
+      if (!s.models.length) $("refMsg").textContent = "No verified YOLOE checkpoint in .local-runtime/assets.";
+      const cam = s.vision.camera.url; if (cam) $("camUrl").value = cam;
+      $("confRange").value = s.vision.runner.conf; $("confValue").textContent = (+s.vision.runner.conf).toFixed(2);
+      ui.modelsLoaded = true;
+    }
+
+    function renderVision(s) {
+      const v = s.vision, cam = v.camera, run = v.runner, eng = v.engine;
+      $("robotEmpty").style.display = cam.connected ? "none" : "flex";
+      $("robotEmpty").textContent = cam.error ? "No ESP32-CAM stream: " + cam.error : "Waiting for the ESP32-CAM stream…";
+      $("stCamFps").textContent = cam.connected ? cam.fps.toFixed(1) : "0";
+      $("stInfFps").textContent = run.inference_fps.toFixed(1);
+      $("stLatency").textContent = run.last ? run.last.latency_ms + " ms" : "–";
+      $("stDevice").textContent = eng.device ? (eng.cpu_fallback ? "CPU*" : eng.device) : "–";
+      $("stDets").textContent = run.last ? run.last.detections.length : "–";
+      $("vRuntime").textContent = `${eng.runtime}${eng.runtime_error ? " — " + eng.runtime_error : ""}${eng.cpu_fallback ? " (CUDA unavailable: CPU fallback)" : ""}`;
+      $("vTarget").textContent = eng.target ? `${eng.target.label} · ${eng.target.model} · ROI ${eng.target.roi_xyxy.map((n) => Math.round(n)).join(",")}` : "none";
+      $("vRunner").textContent = run.error ? `${run.state}: ${run.error}` : `${run.state} · ${run.frames_scanned} frames · conf ≥ ${(+run.conf).toFixed(2)}`;
+      $("vStream").textContent = `${cam.url || "–"} · ${cam.connected ? "connected" : "not connected"} · ${cam.frames} frames`;
+      $("vCapture").textContent = v.capture_url || "–";
+      $("visionMsg").textContent = eng.target ? "" : "No target: set a reference ROI to start detecting.";
+      const dets = run.last ? run.last.detections : [];
+      $("detList").textContent = dets.map((d, i) => `#${i + 1} ${d.label} ${d.score.toFixed(2)} [${Math.round(d.x1)},${Math.round(d.y1)},${Math.round(d.x2)},${Math.round(d.y2)}]`).join("\n");
+      $("detList").style.whiteSpace = "pre";
+      drawOverlay(eng.target && run.last && run.state === "running" ? run.last : null);
+    }
+
+    function drawOverlay(last) {
       const img = $("robotImg"), c = $("overlay");
       c.width = img.clientWidth || 320; c.height = img.clientHeight || 240;
       const ctx = c.getContext("2d");
       ctx.clearRect(0, 0, c.width, c.height);
-      const last = s.detection.last;
-      if (!last || !["searching", "candidate"].includes(s.search.state)) return;
+      if (!last) return;
       const sx = c.width / last.width, sy = c.height / last.height;
+      ctx.font = "bold 13px Segoe UI";
       for (const d of last.detections) {
-        const hit = d.score >= s.search.match_conf;
-        ctx.strokeStyle = hit ? "#f59e0b" : "#38bdf8"; ctx.lineWidth = 2;
-        ctx.strokeRect(d.x1 * sx, d.y1 * sy, (d.x2 - d.x1) * sx, (d.y2 - d.y1) * sy);
-        ctx.fillStyle = ctx.strokeStyle; ctx.font = "12px Segoe UI";
-        ctx.fillText(`${d.label} ${d.score.toFixed(2)}`, d.x1 * sx + 3, Math.max(12, d.y1 * sy - 4));
+        const x = d.x1 * sx, y = d.y1 * sy, w = (d.x2 - d.x1) * sx, h = (d.y2 - d.y1) * sy;
+        ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+        const text = `${d.label} ${(d.score * 100).toFixed(0)}%`;
+        const tw = ctx.measureText(text).width + 8, ty = Math.max(0, y - 18);
+        ctx.fillStyle = "#22c55e"; ctx.fillRect(x, ty, tw, 18);
+        ctx.fillStyle = "#05080c"; ctx.fillText(text, x + 4, ty + 13);
       }
     }
 
-    // ---- controls ---------------------------------------------------------------------------
-    $("startBtn").onclick = () => act("/api/search/start");
-    $("pauseBtn").onclick = () => act("/api/search/pause");
-    $("resumeBtn").onclick = () => act("/api/search/resume");
-    $("stopBtn").onclick = () => act("/api/search/stop");
-    $("estopBtn").onclick = () => act("/api/estop");
-    $("confirmBtn").onclick = () => act("/api/candidate/confirm");
-    $("rejectBtn").onclick = () => act("/api/candidate/reject");
-    document.addEventListener("keydown", (e) => {
-      if (e.code !== "Space") return;
-      const t = e.target;
-      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA")) return;
-      e.preventDefault();
-      act("/api/estop");
-    });
+    function renderGestures(g) {
+      $("webcamEmpty").style.display = g.camera_open ? "none" : "flex";
+      $("webcamEmpty").textContent = !g.running ? "Tab 2 inactive (webcam released)" : g.error ? "Webcam: " + g.error : "Opening the DirectShow webcam…";
+      $("gCapFps").textContent = g.capture_fps.toFixed(1);
+      $("gRecFps").textContent = g.recognition_fps.toFixed(1);
+      $("gFingers").textContent = g.fingers === null ? "–" : g.fingers;
+      $("gLabel").textContent = g.label;
+      $("gWebcam").textContent = (g.camera_open ? "open · " : "closed · ") + (g.webcam && g.webcam.path ? g.webcam.path : "auto");
+      $("gRecognizer").textContent = g.recognizer_ready ? "hand_landmarker.task ready (CPU)" : "not ready";
+      $("gError").textContent = g.error || "–";
+      setSignal(g.signal, g.label);
+    }
+
+    function setSignal(sig, label) {
+      for (const el of document.querySelectorAll(".sig")) el.classList.toggle("on", +el.dataset.signal === sig);
+      $("signalNow").textContent = sig ? `Signal ${sig} · ${["", "forward", "backward", "left", "right"][sig]}` : "STOP / IDLE (0)";
+    }
+
+    // ---- live signal events (SSE) ----------------------------------------------------------
+    function logEvent(e) {
+      const row = document.createElement("div");
+      row.className = e.signal ? "sN" : "s0";
+      const t = e.time.split("T")[1] || e.time;
+      row.textContent = `${t}  ${e.signal ? "SIGNAL " + e.signal : "SIGNAL 0 / STOP"}  ${e.name}  — ${e.label}`;
+      const log = $("eventLog");
+      log.prepend(row);
+      while (log.childElementCount > 300) log.lastChild.remove();
+    }
+    function connectEvents() {
+      const es = new EventSource("/api/gestures/events");
+      es.onopen = () => { $("sseState").textContent = "(live)"; };
+      es.addEventListener("signal", (m) => { const e = JSON.parse(m.data); logEvent(e); setSignal(e.signal, e.label); });
+      es.onerror = () => { $("sseState").textContent = "(reconnecting…)"; };
+    }
+    $("clearLogBtn").onclick = async () => { try { await post("/api/gestures/events/clear"); } catch (_) {} $("eventLog").innerHTML = ""; };
+
+    // ---- Tab 1 controls ----------------------------------------------------------------------
     $("camBtn").onclick = async () => {
-      try { const r = await post("/api/camera", { base_url: $("camUrl").value.trim() }); $("camMsg").textContent = "Stream: " + r.stream_url; }
+      try { const r = await post("/api/vision/camera", { base_url: $("camUrl").value.trim() }); $("camMsg").textContent = "Stream: " + r.stream_url; }
       catch (e) { $("camMsg").textContent = e.message; }
     };
+    $("confRange").oninput = () => { $("confValue").textContent = (+$("confRange").value).toFixed(2); };
+    $("confRange").onchange = async () => { try { await post("/api/vision/settings", { conf: +$("confRange").value }); } catch (e) { $("refMsg").textContent = e.message; } };
 
-    // ---- reference photo + box --------------------------------------------------------------
     function drawRef() {
       const c = $("refCanvas"), ctx = c.getContext("2d");
       ctx.clearRect(0, 0, c.width, c.height);
       if (ui.refImg) ctx.drawImage(ui.refImg, 0, 0, c.width, c.height);
-      else { ctx.fillStyle = "#070b11"; ctx.fillRect(0, 0, c.width, c.height); ctx.fillStyle = "#64748b"; ctx.font = "13px Segoe UI"; ctx.fillText("Upload a photo of the lost item", 60, c.height / 2); }
-      if (ui.roi) { const [x, y, w, h] = ui.roi; ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h); ctx.fillStyle = "rgba(245,158,11,.14)"; ctx.fillRect(x, y, w, h); }
+      else { ctx.fillStyle = "#070b11"; ctx.fillRect(0, 0, c.width, c.height); ctx.fillStyle = "#64748b"; ctx.font = "13px Segoe UI"; ctx.fillText("Grab a frame or upload a photo", 70, c.height / 2); }
+      if (ui.roi) { const [x, y, w, h] = ui.roi; const lw = Math.max(2, c.width / 200); ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = lw; ctx.strokeRect(x, y, w, h); ctx.fillStyle = "rgba(245,158,11,.14)"; ctx.fillRect(x, y, w, h); }
     }
     function loadRef(dataUrl) {
       const img = new Image();
       img.onload = () => {
         ui.refDataUrl = dataUrl; ui.refImg = img;
         const c = $("refCanvas"); c.width = img.width; c.height = img.height;
-        centerBox(); $("setPromptBtn").disabled = false;
-        $("refMsg").textContent = `Photo ${img.width}×${img.height}. Drag a tight box around the object, then press “Set target”.`;
+        centerBox(); $("setTargetBtn").disabled = false;
+        $("refMsg").textContent = `Reference ${img.width}×${img.height}. Drag a tight box around the object, then press “Set Target”.`;
       };
+      img.onerror = () => { $("refMsg").textContent = "Could not read that image."; };
       img.src = dataUrl;
     }
     function centerBox() { if (!ui.refImg) return; const c = $("refCanvas"); ui.roi = [Math.round(c.width * .25), Math.round(c.height * .25), Math.round(c.width * .5), Math.round(c.height * .5)]; drawRef(); }
@@ -302,39 +378,29 @@
     rc.addEventListener("pointermove", (e) => { if (!ui.dragging) return; const [cx, cy] = pt(e), [sx, sy] = ui.start; ui.roi = [Math.round(Math.min(sx, cx)), Math.round(Math.min(sy, cy)), Math.round(Math.abs(cx - sx)), Math.round(Math.abs(cy - sy))]; drawRef(); });
     rc.addEventListener("pointerup", () => { ui.dragging = false; });
     $("centerBtn").onclick = centerBox;
-    $("uploadInput").onchange = (e) => { const f = e.target.files && e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => loadRef(r.result); r.readAsDataURL(f); };
-    $("useRobotBtn").onclick = async () => {
+    $("uploadInput").onchange = (e) => { const f = e.target.files && e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => loadRef(r.result); r.readAsDataURL(f); e.target.value = ""; };
+    $("grabBtn").onclick = async () => {
       try {
-        const resp = await fetch("/api/robot.jpg?t=" + Date.now(), { cache: "no-store" });
-        if (!resp.ok) throw new Error("No robot frame yet — connect the camera first.");
-        const blob = await resp.blob(); const r = new FileReader(); r.onload = () => loadRef(r.result); r.readAsDataURL(blob);
+        const resp = await fetch("/api/vision/snapshot?t=" + Date.now(), { cache: "no-store" });
+        if (!resp.ok) { let d = {}; try { d = await resp.json(); } catch (_) {} throw new Error(d.error || resp.statusText); }
+        const src = resp.headers.get("X-Snapshot-Source");
+        const blob = await resp.blob(); const r = new FileReader(); r.onload = () => { loadRef(r.result); $("refMsg").textContent += ` (from ESP32-CAM ${src})`; }; r.readAsDataURL(blob);
       } catch (e) { $("refMsg").textContent = e.message; }
     };
-    $("setPromptBtn").onclick = async () => {
+    $("setTargetBtn").onclick = async () => {
       if (!ui.refDataUrl || !ui.roi) return;
-      $("setPromptBtn").disabled = true; $("refMsg").textContent = "Encoding the visual prompt…";
+      $("setTargetBtn").disabled = true; $("refMsg").textContent = "Loading the local model and encoding the visual prompt…";
       try {
-        const r = await post("/api/prompt", { image_base64: ui.refDataUrl, roi: ui.roi, model: $("modelSelect").value, label: $("labelInput").value.trim() || "target" });
-        $("refMsg").textContent = `Target set (${r.model}, ${r.device}, warm-up ${r.warmup_ms} ms). Start the search when ready.`;
+        const r = await post("/api/vision/target", { image_base64: ui.refDataUrl, roi: ui.roi, model: $("modelSelect").value,
+                                                     label: $("labelInput").value.trim() || "target", conf: +$("confRange").value });
+        $("refMsg").textContent = `Target “${r.label}” set (${r.model} on ${r.device}, prompt encoded once in ${r.warmup_ms} ms).`;
       } catch (e) { $("refMsg").textContent = e.message; }
-      $("setPromptBtn").disabled = false; poll();
+      $("setTargetBtn").disabled = false; poll();
     };
-    $("clearPromptBtn").onclick = async () => { try { await post("/api/prompt/clear"); $("refMsg").textContent = "Target cleared."; } catch (e) { $("refMsg").textContent = e.message; } poll(); };
+    $("clearTargetBtn").onclick = async () => { try { await post("/api/vision/target/clear"); $("refMsg").textContent = "Target cleared."; } catch (e) { $("refMsg").textContent = e.message; } poll(); };
 
     // ---- boot -------------------------------------------------------------------------------
-    async function boot() {
-      try {
-        const h = await (await fetch("/api/health", { cache: "no-store" })).json();
-        const sel = $("modelSelect");
-        for (const m of h.available_models) { const o = document.createElement("option"); o.value = m; o.textContent = m; sel.appendChild(o); }
-        if (!h.available_models.length) $("refMsg").textContent = "No YOLOE checkpoints found in " + h.assets_dir;
-        if (h.default_camera_base) $("camUrl").value = h.default_camera_base;
-      } catch (_) {}
-      $("robotImg").src = "/api/robot.mjpg";
-      $("webcamImg").src = "/api/webcam.mjpg";
-      drawRef(); poll(); setInterval(poll, 250);
-    }
-    boot();
+    drawRef(); connectEvents(); poll(); setInterval(poll, 200);
   </script>
 </body>
 </html>
