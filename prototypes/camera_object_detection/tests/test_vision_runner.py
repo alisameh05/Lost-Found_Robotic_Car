@@ -5,9 +5,11 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pytest
+from clip_tokenizer import ClipTokenizer
 from local_assets import (
     ASSETS,
     GUARD,
@@ -18,10 +20,12 @@ from local_assets import (
 )
 from PIL import Image
 from vision_runner import (
+    DEFAULT_CLASSES,
     PromptSpec,
     VisionRunner,
     YoloeEngine,
     build_prompt,
+    build_text_prompt,
     clamp_conf,
     decode_image,
     filter_rows,
@@ -36,6 +40,8 @@ def test_pinned_manifest_matches_the_issue_and_assets_json():
     assert ASSETS["yoloe-26s-seg.pt"] == (31_072_171, "48f24206bc8680d60cbbfa296b0140da849669b9515058b72f5a945142df0654")
     assert ASSETS["yoloe-26n-seg.pt"] == (11_710_443, "1741c1f8da3cea47e2c01829c334a50dc0b9bbd05e685b90a3ce84fae32c8c1b")
     assert ASSETS["hand_landmarker.task"] == (7_819_105, "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1")
+    assert ASSETS["mobileclip2_b.ts"] == (253_794_476, "35d7f213e4d75f38514e4656ad3cb91158bd33e3805d8ac349f23b186f66982f")
+    assert ASSETS["bpe_simple_vocab_16e6.txt.gz"] == (1_356_917, "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a")
 
 
 def test_verify_asset_checks_exact_size_and_sha256(tmp_path):
@@ -187,6 +193,9 @@ class FakeModel:
     def __init__(self, rows):
         self.calls = []
         self.rows = rows
+
+    def set_classes(self, names, embeddings):
+        self.classes = (list(names), embeddings)
 
     def predict(self, **options):
         self.calls.append(options)
@@ -384,3 +393,96 @@ def test_runner_idles_without_a_target_and_clear_stops_detection(tmp_path):
         assert runner.status()["last"] is None
     finally:
         runner.stop()
+
+
+# --- class names (text prompts) ---------------------------------------------------------------
+
+
+def test_build_text_prompt_validates_and_merges_names():
+    p = build_text_prompt(["cup", " Cell  phone ", "CUP", "", "id card"], "yoloe-26s-seg.pt")
+    assert p.mode == "text" and p.class_names == ("cup", "Cell phone", "id card")
+    assert p.boxes == () and p.reference_bgr is None
+    assert build_text_prompt("keys, wallet,keys", "yoloe-26n-seg.pt").class_names == ("keys", "wallet")
+    for bad in ([], [" ", ""], ["<b>"], ["café"], 7):
+        with pytest.raises(ValueError):
+            build_text_prompt(bad, "yoloe-26s-seg.pt")
+    with pytest.raises(ValueError, match="at most"):
+        build_text_prompt([f"c{i}" for i in range(151)], "yoloe-26s-seg.pt")
+    assert len(DEFAULT_CLASSES) == len({n.casefold() for n in DEFAULT_CLASSES}) == 95
+    assert build_text_prompt(list(DEFAULT_CLASSES), "yoloe-26s-seg.pt").class_names == DEFAULT_CLASSES
+
+
+def text_engine(tmp_path, rows):
+    encoded = []
+
+    def encode(model, names):
+        encoded.append(names)
+        return f"tpe{len(encoded)}"
+
+    loaded = []
+
+    def load(path, device):
+        model = FakeModel(rows)
+        loaded.append(model)
+        return model
+
+    engine = YoloeEngine(tmp_path, load_model=load, vp_predictor=FakeVP, device="cpu",
+                         verify=lambda assets, name: assets / name, text_encoder=encode)
+    return engine, encoded, loaded
+
+
+def test_engine_detects_named_classes_from_text_and_caches_embeddings(tmp_path):
+    rows = [[1, 1, 20, 20, 0.9, 2], [2, 2, 30, 30, 0.2, 0], [3, 3, 9, 9, 0.6, 1]]
+    engine, encoded, loaded = text_engine(tmp_path, rows)
+    spec = build_text_prompt(["person", "cup", "keys"], "yoloe-26s-seg.pt")
+    result = engine.set_prompt(spec)
+    assert result["mode"] == "text" and result["classes"] == ["person", "cup", "keys"] and result["boxes"] == 0
+    assert loaded[0].classes == (["person", "cup", "keys"], "tpe1")
+    assert loaded[0].calls == []  # no visual-prompt predict in text mode
+    out = engine.detect(np.zeros((48, 64, 3), np.uint8), 64, 48, 0.25)
+    assert [(d["label"], d["class_id"], d["score"]) for d in out["detections"]] == [("keys", 2, 0.9), ("cup", 1, 0.6)]
+    assert list(out["best"]) == ["keys", "cup", "person"]  # strongest first
+    assert engine.status()["target"]["mode"] == "text" and engine.status()["target"]["boxes"] == []
+
+    engine.release()  # leaving Tab 1
+    engine.set_prompt(spec)  # back on Tab 1: embeddings reused, the encoder is not run again
+    assert encoded == [("person", "cup", "keys")] and loaded[1].classes == (["person", "cup", "keys"], "tpe1")
+    engine.set_prompt(build_text_prompt(["bottle"], "yoloe-26s-seg.pt"))
+    assert encoded[-1] == ("bottle",)
+
+
+def test_text_hint_lists_only_the_strongest_ten_classes(tmp_path):
+    rows = [[1, 1, 20, 20, 0.05 + i / 100, i] for i in range(15)]
+    engine, _, _ = text_engine(tmp_path, rows)
+    engine.set_prompt(build_text_prompt([f"c{i}" for i in range(20)], "yoloe-26n-seg.pt"))
+    out = engine.detect(np.zeros((48, 64, 3), np.uint8), 64, 48, 0.9)
+    assert out["detections"] == [] and list(out["best"]) == [f"c{i}" for i in range(14, 4, -1)]
+
+
+def test_runner_encodes_the_default_classes_when_tab_one_starts(tmp_path):
+    engine, encoded, _ = text_engine(tmp_path, [[1, 1, 20, 20, 0.8, 0]])
+    engine.set_default(build_text_prompt(["person", "cup"], "yoloe-26s-seg.pt"))
+    assert not engine.loaded and encoded == []
+    camera = FakeCamera()
+    camera.frame = Frame(jpeg_bytes(), 1, time.monotonic())
+    runner = VisionRunner(engine, camera)
+    runner.start()
+    try:
+        assert wait_for(lambda: (runner.status()["last"] or {}).get("frame_seq") == 1)
+        assert runner.status()["last"]["detections"][0]["label"] == "person"
+        assert encoded == [("person", "cup")]
+    finally:
+        runner.stop()
+
+
+VOCAB = Path(__file__).resolve().parents[3] / ".local-runtime" / "assets" / "bpe_simple_vocab_16e6.txt.gz"
+
+
+@pytest.mark.skipif(not VOCAB.exists(), reason="local CLIP vocabulary not provisioned")
+def test_tokenizer_matches_clip_token_ids():
+    tok = ClipTokenizer(VOCAB)
+    row = tok.tokenize(["a photo of a cat"])[0]
+    assert row[:7] == [49406, 320, 1125, 539, 320, 2368, 49407] and len(row) == 77 and set(row[7:]) == {0}
+    assert tok.tokenize(["Cell  Phone"])[0][:4] == [49406, 5533, 1951, 49407]
+    with pytest.raises(ValueError):
+        tok.encode("<|endoftext|>")

@@ -109,6 +109,12 @@ class FakeGestures:
 
 
 class FakeEngine:
+    def __init__(self):
+        self.default = None
+
+    def set_default(self, spec):
+        self.default = spec
+
     def status(self):
         return {"runtime": "ready", "device": "cpu", "target": None}
 
@@ -481,3 +487,39 @@ def test_no_simulation_or_car_output_remains():
     source = "\n".join(p.read_text(encoding="utf-8") for p in here.glob("*.py"))
     for forbidden in ("--sim-car", "SimulatedLink", "ble_terminal_link", "serial_link", "BleTerminalCommandLink"):
         assert forbidden not in source
+
+
+def test_target_by_class_names(live):
+    port, rt, _ = live
+    rt.activate("vision")
+    body = {"mode": "text", "classes": ["cup", "Keys", "cell phone", "keys", " "], "model": "yoloe-26s-seg.pt", "conf": 0.3}
+    response, data = call(port, "POST", "/api/vision/target", body)
+    assert response.status == 200, data
+    spec = rt.runner.specs[-1]
+    assert spec.mode == "text" and spec.class_names == ("cup", "Keys", "cell phone") and spec.boxes == ()
+    assert rt.runner.conf == 0.3
+    response, data = call(port, "POST", "/api/vision/target", {"classes": "bottle, wallet"})
+    assert response.status == 200 and rt.runner.specs[-1].class_names == ("bottle", "wallet")
+    for bad in ([], "", [" "], ["<script>"], 5):
+        response, data = call(port, "POST", "/api/vision/target", {"mode": "text", "classes": bad})
+        assert response.status == 400, (bad, data)
+
+
+def test_class_names_need_the_text_encoder_assets(live):
+    port, rt, _ = live
+    rt.activate("vision")
+    rt.assets["mobileclip2_b.ts"] = AssetStatus("mobileclip2_b.ts", False, "missing")
+    assert json.loads(call(port, "GET", "/api/status")[1])["text_ready"] is False
+    response, data = call(port, "POST", "/api/vision/target", {"mode": "text", "classes": ["cup"]})
+    assert response.status == 400 and "text encoder" in json.loads(data)["error"]
+    assert server.install_default_classes(rt) is False and rt.engine.default is None
+
+
+def test_default_classes_are_installed_and_reported(live):
+    port, rt, _ = live
+    assert server.install_default_classes(rt) is True
+    spec = rt.engine.default
+    assert spec.mode == "text" and spec.model == "yoloe-26s-seg.pt"
+    assert {"person", "cup", "cell phone", "keys", "wallet"} <= set(spec.class_names)
+    status = json.loads(call(port, "GET", "/api/status")[1])
+    assert status["text_ready"] is True and status["default_classes"] == list(spec.class_names)

@@ -121,7 +121,24 @@
       </div>
       <div>
         <section class="card">
-          <h2>Reference photo + named class boxes</h2>
+          <h2>Detect objects by class name</h2>
+          <textarea id="classText" rows="4" spellcheck="false" style="width:100%; box-sizing:border-box; resize:vertical; font: 12px/1.4 Consolas, monospace; background: var(--panel-2); color: inherit; border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px;"></textarea>
+          <div class="row">
+            <label for="modelSelect">Model</label>
+            <select id="modelSelect"></select>
+            <label for="confRange">Confidence ≥</label>
+            <input id="confRange" type="range" min="0.05" max="0.95" step="0.01" value="0.25" />
+            <b id="confValue">0.25</b>
+          </div>
+          <div class="row">
+            <button id="detectNamesBtn" class="primary" type="button">Detect these classes</button>
+            <button id="resetNamesBtn" type="button">Default list</button>
+            <button id="clearTargetBtn" type="button">Stop detecting</button>
+          </div>
+          <div class="muted" id="namesMsg">Comma-separated class names (e.g. cup, keys, wallet, cell phone). The default list (80 everyday COCO classes + common lost items) is detected automatically when Tab 1 starts.</div>
+        </section>
+        <section class="card">
+          <h2>Teach by example (optional): reference photo + named boxes</h2>
           <div class="row">
             <button id="grabBtn" class="primary" type="button">Grab ESP32-CAM frame</button>
             <label class="primary" style="cursor:pointer; padding: 6px 12px; border: 1px solid #0369a1; border-radius: 7px; font-size: 13px;">
@@ -138,17 +155,9 @@
           <canvas id="refCanvas" width="320" height="240"></canvas>
           <div class="boxlist" id="boxList"></div>
           <div class="row">
-            <label for="modelSelect">Model</label>
-            <select id="modelSelect"></select>
-            <label for="confRange">Confidence ≥</label>
-            <input id="confRange" type="range" min="0.05" max="0.95" step="0.01" value="0.25" />
-            <b id="confValue">0.25</b>
+            <button id="setTargetBtn" class="primary" type="button" disabled>Set Classes from boxes</button>
           </div>
-          <div class="row">
-            <button id="setTargetBtn" class="primary" type="button" disabled>Set Classes</button>
-            <button id="clearTargetBtn" type="button">Clear Classes</button>
-          </div>
-          <div class="muted" id="refMsg">Grab a frame or upload a photo. Type a class name, drag a tight box around that object, repeat for other objects, then press “Set Classes”.</div>
+          <div class="muted" id="refMsg">For a specific object the names don't catch: grab a frame or upload a photo, type a class name, drag a tight box around that object, repeat, then press “Set Classes from boxes”. This replaces the class-name list until you press “Detect these classes” again.</div>
         </section>
         <section class="card">
           <h2>Detector</h2>
@@ -292,6 +301,13 @@
       if (!s.models.length) $("refMsg").textContent = "No verified YOLOE checkpoint in .local-runtime/assets.";
       const cam = s.vision.camera.url; if (cam) $("camUrl").value = cam;
       $("confRange").value = s.vision.runner.conf; $("confValue").textContent = (+s.vision.runner.conf).toFixed(2);
+      ui.defaultClasses = s.default_classes || [];
+      const tgt = s.vision.engine.target;
+      $("classText").value = (tgt && tgt.mode === "text" ? tgt.classes : ui.defaultClasses).join(", ");
+      if (!s.text_ready) {
+        $("detectNamesBtn").disabled = $("resetNamesBtn").disabled = true;
+        $("namesMsg").textContent = "Class names need the local text encoder files (mobileclip2_b.ts, bpe_simple_vocab_16e6.txt.gz) in .local-runtime/assets — see the README. Teach by example below still works.";
+      }
       ui.modelsLoaded = true;
     }
 
@@ -306,11 +322,16 @@
       $("stDets").textContent = run.last ? run.last.detections.length : "–";
       $("vRuntime").textContent = `${eng.runtime}${eng.runtime_error ? " — " + eng.runtime_error : ""}${eng.cpu_fallback ? " (CUDA unavailable: CPU fallback)" : ""}`;
       const tgt = eng.target;
-      $("vTarget").textContent = tgt ? `${(tgt.classes || []).join(", ")} · ${tgt.model} · ${(tgt.boxes || []).length} box(es)` : "none";
+      const names = tgt ? (tgt.classes || []) : [];
+      const shown = names.length > 8 ? names.slice(0, 8).join(", ") + ` … (+${names.length - 8})` : names.join(", ");
+      $("vTarget").textContent = !tgt ? "none" : tgt.mode === "text"
+        ? `by name: ${names.length} classes (${shown}) · ${tgt.model}`
+        : `by example: ${shown} · ${(tgt.boxes || []).length} box(es) · ${tgt.model}`;
       $("vRunner").textContent = run.error ? `${run.state}: ${run.error}` : `${run.state} · ${run.frames_scanned} frames · conf ≥ ${(+run.conf).toFixed(2)}`;
       $("vStream").textContent = `${cam.url || "–"} · ${cam.connected ? "connected" : "not connected"} · ${cam.frames} frames`;
       $("vCapture").textContent = v.capture_url || "–";
-      $("visionMsg").textContent = tgt ? "" : "No classes set: draw one or more named boxes on a reference photo, then press “Set Classes”.";
+      $("visionMsg").textContent = tgt ? (run.state === "encoding" ? "Loading the model and encoding the classes…" : "")
+        : "Detection stopped: press “Detect these classes” (or teach by example).";
       const live = tgt && run.last && run.state === "running" ? run.last : null;
       const dets = live ? live.detections : [];
       $("detList").textContent = dets.map((d, i) => `#${i + 1} ${d.label} ${d.score.toFixed(2)} [${Math.round(d.x1)},${Math.round(d.y1)},${Math.round(d.x2)},${Math.round(d.y2)}]`).join("\n");
@@ -323,9 +344,15 @@
     function renderScoreHint(tgt, live, conf) {
       const el = $("scoreHint");
       if (!tgt || !live || !live.best) { el.style.display = "none"; el.innerHTML = ""; return; }
-      const parts = (tgt.classes || []).map((name, i) => {
+      const classes = tgt.classes || [];
+      // By name: the strongest classes in this frame (the server sends the top 10); by example: every class.
+      const listed = tgt.mode === "text"
+        ? Object.keys(live.best).sort((a, b) => live.best[b] - live.best[a]).slice(0, 5)
+        : classes;
+      if (!listed.length) { el.innerHTML = "Best score this frame: nothing above 0.05"; el.style.display = "block"; return; }
+      const parts = listed.map((name) => {
         const score = live.best[name];
-        const color = colorAt(i);
+        const color = colorAt(classes.findIndex((n) => n === name));
         if (score === undefined || score === null || score <= 0) return `<span style="color:${color}">${escapeText(name)}</span> <span class="below">not seen</span>`;
         const below = score < conf;
         return `<span style="color:${color}">${escapeText(name)}</span> ${score.toFixed(2)}${below ? ` <span class="below">below ${conf.toFixed(2)}</span>` : " ✓"}`;
@@ -395,7 +422,7 @@
       catch (e) { $("camMsg").textContent = e.message; }
     };
     $("confRange").oninput = () => { $("confValue").textContent = (+$("confRange").value).toFixed(2); };
-    $("confRange").onchange = async () => { try { await post("/api/vision/settings", { conf: +$("confRange").value }); } catch (e) { $("refMsg").textContent = e.message; } };
+    $("confRange").onchange = async () => { try { await post("/api/vision/settings", { conf: +$("confRange").value }); } catch (e) { $("namesMsg").textContent = e.message; } };
 
     function drawRef() {
       const c = $("refCanvas"), ctx = c.getContext("2d");
@@ -500,7 +527,18 @@
       } catch (e) { $("refMsg").textContent = e.message; }
       $("setTargetBtn").disabled = !(ui.refDataUrl && ui.boxes.length); poll();
     };
-    $("clearTargetBtn").onclick = async () => { try { await post("/api/vision/target/clear"); $("refMsg").textContent = "Classes cleared: detection stopped until you set classes again."; } catch (e) { $("refMsg").textContent = e.message; } poll(); };
+    $("clearTargetBtn").onclick = async () => { try { await post("/api/vision/target/clear"); $("namesMsg").textContent = "Detection stopped until you set classes again."; } catch (e) { $("namesMsg").textContent = e.message; } poll(); };
+    $("resetNamesBtn").onclick = () => { $("classText").value = (ui.defaultClasses || []).join(", "); $("namesMsg").textContent = "Default list restored: press “Detect these classes”."; };
+    $("detectNamesBtn").onclick = async () => {
+      const classes = $("classText").value.split(/[,\n]/).map((n) => n.trim()).filter(Boolean);
+      if (!classes.length) { $("namesMsg").textContent = "Type at least one class name."; return; }
+      $("detectNamesBtn").disabled = true; $("namesMsg").textContent = `Encoding ${classes.length} class name(s) with the local text encoder…`;
+      try {
+        const r = await post("/api/vision/target", { mode: "text", classes, model: $("modelSelect").value, conf: +$("confRange").value });
+        $("namesMsg").textContent = `Detecting ${r.classes.length} classes with ${r.model} on ${r.device} (encoded in ${r.warmup_ms} ms).`;
+      } catch (e) { $("namesMsg").textContent = e.message; }
+      $("detectNamesBtn").disabled = false; poll();
+    };
 
     // ---- boot -------------------------------------------------------------------------------
     renderBoxes(); connectEvents(); poll(); setInterval(poll, 200);

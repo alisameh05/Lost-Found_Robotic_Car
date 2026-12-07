@@ -23,12 +23,21 @@ REPO_ROOT = HERE.parents[1]
 YOLOE_MODELS = ("yoloe-26s-seg.pt", "yoloe-26n-seg.pt")
 DEFAULT_MODEL = YOLOE_MODELS[0]
 HAND_LANDMARKER = "hand_landmarker.task"
+# YOLOE-26 text prompts (``text_model: mobileclip2:b`` in yoloe-26-seg.yaml). Provisioned once into
+# .local-runtime/assets by hand (see README); optional: without them only visual prompts work.
+TEXT_ENCODER = "mobileclip2_b.ts"
+CLIP_VOCAB = "bpe_simple_vocab_16e6.txt.gz"
+TEXT_ASSETS = (TEXT_ENCODER, CLIP_VOCAB)
 
-# name -> (exact bytes, sha256); mirrors experiments/vision/assets.json
+# name -> (exact bytes, sha256); the first three mirror experiments/vision/assets.json
 ASSETS: dict[str, tuple[int, str]] = {
     "yoloe-26s-seg.pt": (31_072_171, "48f24206bc8680d60cbbfa296b0140da849669b9515058b72f5a945142df0654"),
     "yoloe-26n-seg.pt": (11_710_443, "1741c1f8da3cea47e2c01829c334a50dc0b9bbd05e685b90a3ce84fae32c8c1b"),
     HAND_LANDMARKER: (7_819_105, "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"),
+    # github.com/ultralytics/assets/releases/download/v8.4.0/mobileclip2_b.ts
+    TEXT_ENCODER: (253_794_476, "35d7f213e4d75f38514e4656ad3cb91158bd33e3805d8ac349f23b186f66982f"),
+    # github.com/openai/CLIP/blob/main/clip/bpe_simple_vocab_16e6.txt.gz (MIT)
+    CLIP_VOCAB: (1_356_917, "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a"),
 }
 
 NETWORK_EVENTS = frozenset({

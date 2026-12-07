@@ -78,6 +78,9 @@ $pinned = [ordered]@{
   "yoloe-26s-seg.pt"     = @{ Bytes = 31072171; Sha = "48f24206bc8680d60cbbfa296b0140da849669b9515058b72f5a945142df0654"; Required = $true }
   "yoloe-26n-seg.pt"     = @{ Bytes = 11710443; Sha = "1741c1f8da3cea47e2c01829c334a50dc0b9bbd05e685b90a3ce84fae32c8c1b"; Required = $false }
   "hand_landmarker.task" = @{ Bytes = 7819105;  Sha = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"; Required = $true }
+  # YOLOE-26 text encoder + CLIP tokenizer vocabulary (class names); provisioned by hand, see README
+  "mobileclip2_b.ts"             = @{ Bytes = 253794476; Sha = "35d7f213e4d75f38514e4656ad3cb91158bd33e3805d8ac349f23b186f66982f"; Required = $false }
+  "bpe_simple_vocab_16e6.txt.gz" = @{ Bytes = 1356917;   Sha = "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a"; Required = $false }
 }
 foreach ($name in $pinned.Keys) {
   $pin = $pinned[$name]
@@ -88,7 +91,8 @@ foreach ($name in $pinned.Keys) {
   elseif ((Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant() -ne $pin.Sha) { $problem = "SHA-256 mismatch" }
   if ($problem) {
     if ($pin.Required) { Fail "Local model $name in $assets is invalid ($problem). Run .\experiments\vision\setup.ps1." }
-    Warn "Optional model $name is unavailable ($problem); only the others are selectable."
+    if ($name -like "*.pt") { Warn "Optional model $name is unavailable ($problem); only the others are selectable." }
+    else { Warn "Optional $name is unavailable ($problem); detection by class name is off (teach by example still works). See README." }
   } else {
     Info "  $name OK (size + SHA-256)"
   }

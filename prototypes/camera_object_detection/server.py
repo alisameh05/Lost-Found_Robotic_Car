@@ -1,7 +1,8 @@
 """PROTOTYPE — unqualified Fixture: two-tab local server on real hardware, strictly offline.
 
 Tab 1 ("vision"):  ESP32-CAM (OV2640) over LAN HTTP (``:81/stream`` + ``/capture``) with local
-                   YOLOE visual-prompt detection (``yoloe-26s-seg.pt`` default, ``yoloe-26n-seg.pt``).
+                   YOLOE detection of named classes (``yoloe-26s-seg.pt`` default, ``yoloe-26n-seg.pt``):
+                   a default class list by name via the local text encoder, or named example boxes.
 Tab 2 ("gestures"): laptop DirectShow webcam + local MediaPipe Hand Landmarker emitting direct
                    stabilized signals 1/2/3/4 and 0/STOP to this UI only (no BLE / Serial output).
 
@@ -46,6 +47,7 @@ for _path in (str(HERE), str(REPO_ROOT)):
 from local_assets import (  # noqa: E402
     DEFAULT_MODEL,
     HAND_LANDMARKER,
+    TEXT_ASSETS,
     YOLOE_MODELS,
     AssetStatus,
     check_assets,
@@ -196,6 +198,11 @@ class Runtime:
                 raise
             return frame.jpeg, "stream"
 
+    @property
+    def text_ready(self) -> bool:
+        """The local text encoder + tokenizer vocabulary passed size + SHA-256 checks."""
+        return all(self.assets.get(name) is not None and self.assets[name].ok for name in TEXT_ASSETS)
+
     def state(self) -> dict[str, Any]:
         webcam: dict[str, Any] = {"path": self.settings.webcam_path}
         if self._webcam_info is not None:
@@ -208,6 +215,8 @@ class Runtime:
             "assets": {name: status.as_dict() for name, status in self.assets.items()},
             "models": [m for m in YOLOE_MODELS if self.assets.get(m) and self.assets[m].ok],
             "default_model": self.settings.model,
+            "text_ready": self.text_ready,
+            "default_classes": list(_default_classes()),
             "offline": {"YOLO_OFFLINE": os.environ.get("YOLO_OFFLINE"),
                         "YOLO_AUTOINSTALL": os.environ.get("YOLO_AUTOINSTALL")},
             "vision": {
@@ -323,13 +332,14 @@ class PrototypeHandler(BaseHTTPRequestHandler):
 
         last = 0
         shown = placeholder_jpeg()
+        stopping = self.runtime.stopping  # bound once: this long-lived stream must not re-read the global
         try:
             # Browsers mark an <img> broken when a multipart stream starts without a part, so a
             # valid placeholder goes first; while idle the last image is repeated as a keep-alive
             # (which also raises OSError once the browser has gone away).
             write_part(shown)
             last_write = time.monotonic()
-            while not self.runtime.stopping.is_set():
+            while not stopping.is_set():
                 item = next_frame(last)
                 if item is None:
                     time.sleep(0.02)
@@ -350,13 +360,14 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        worker = self.runtime.gestures
+        rt = self.runtime  # bound once: this long-lived stream must not re-read the global
+        worker = rt.gestures
         try:
             status = worker.status()
             hello = {"signal": status["signal"], "name": status["name"], "label": status["label"]}
             self.wfile.write(f"retry: 1000\nevent: hello\ndata: {json.dumps(hello)}\n\n".encode())
             self.wfile.flush()
-            while not self.runtime.stopping.is_set():
+            while not rt.stopping.is_set():
                 events = worker.wait_events(after, SSE_KEEPALIVE_SECONDS)
                 if not events:
                     self.wfile.write(b": keep-alive\n\n")
@@ -459,9 +470,17 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
     def _set_target(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Body: ``image_base64``, ``boxes: [{"roi": [x, y, w, h], "label": "<class>"}, ...]``, ``model``,
-        optional ``conf``. A single ``roi`` + ``label`` is accepted as one box."""
-        from vision_runner import build_prompt, clamp_conf, decode_image
+        """Text body: ``classes: ["cup", ...]`` (or a comma-separated string), ``model``, optional ``conf``.
+
+        Visual body: ``image_base64``, ``boxes: [{"roi": [x, y, w, h], "label": "<class>"}, ...]``,
+        ``model``, optional ``conf``. A single ``roi`` + ``label`` is accepted as one box.
+        """
+        from vision_runner import (
+            build_prompt,
+            build_text_prompt,
+            clamp_conf,
+            decode_image,
+        )
 
         rt = self.runtime
         model = str(body.get("model") or rt.settings.model)
@@ -470,17 +489,23 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         status = rt.assets.get(model)
         if status is None or not status.ok:
             raise ValueError(f"{model} is not available: {status.error if status else 'unknown asset'}")
-        try:
-            ref_bgr, width, height = decode_image(decode_data_url(str(body.get("image_base64") or "")))
-        except OSError as exc:  # PIL.UnidentifiedImageError and friends
-            raise ValueError("The reference must be a readable JPEG or PNG image.") from exc
-        raw_boxes = body.get("boxes")
-        if raw_boxes is None and "roi" in body:
-            raw_boxes = [{"roi": body.get("roi"), "label": body.get("label") or "target"}]
-        if not isinstance(raw_boxes, list) or not all(isinstance(b, dict) for b in raw_boxes):
-            raise ValueError("boxes must be a list of {roi: [x, y, w, h], label: class name}.")
-        entries = [(b.get("roi"), b.get("label")) for b in raw_boxes]
-        spec = build_prompt(ref_bgr, width, height, entries, model)
+        if body.get("mode") == "text" or "classes" in body:
+            if not rt.text_ready:
+                raise ValueError("Class names need the local text encoder (mobileclip2_b.ts) and "
+                                 "bpe_simple_vocab_16e6.txt.gz in .local-runtime/assets; see the README.")
+            spec = build_text_prompt(body.get("classes"), model)
+        else:
+            try:
+                ref_bgr, width, height = decode_image(decode_data_url(str(body.get("image_base64") or "")))
+            except OSError as exc:  # PIL.UnidentifiedImageError and friends
+                raise ValueError("The reference must be a readable JPEG or PNG image.") from exc
+            raw_boxes = body.get("boxes")
+            if raw_boxes is None and "roi" in body:
+                raw_boxes = [{"roi": body.get("roi"), "label": body.get("label") or "target"}]
+            if not isinstance(raw_boxes, list) or not all(isinstance(b, dict) for b in raw_boxes):
+                raise ValueError("boxes must be a list of {roi: [x, y, w, h], label: class name}.")
+            entries = [(b.get("roi"), b.get("label")) for b in raw_boxes]
+            spec = build_prompt(ref_bgr, width, height, entries, model)
         conf = clamp_conf(body["conf"]) if "conf" in body else None
         if conf is not None:
             rt.runner.set_conf(conf)
@@ -547,8 +572,27 @@ def build_runtime(settings: Settings, assets: dict[str, AssetStatus]) -> Runtime
     except Exception as exc:  # noqa: BLE001 - reported in the UI
         selected["error"] = str(exc)
     gestures = GestureSignalWorker(open_camera, open_recognizer, webcam.encode_preview)
-    return Runtime(settings, camera=camera, engine=engine, runner=runner, gestures=gestures,
-                   assets=assets, webcam_info=webcam_info)
+    runtime = Runtime(settings, camera=camera, engine=engine, runner=runner, gestures=gestures,
+                      assets=assets, webcam_info=webcam_info)
+    install_default_classes(runtime)
+    return runtime
+
+
+def _default_classes() -> tuple[str, ...]:
+    from vision_runner import DEFAULT_CLASSES
+
+    return DEFAULT_CLASSES
+
+
+def install_default_classes(runtime: Runtime) -> bool:
+    """Detect the default class list as soon as Tab 1 runs (when the text assets are present)."""
+    from vision_runner import build_text_prompt
+
+    model_status = runtime.assets.get(runtime.settings.model)
+    if not runtime.text_ready or model_status is None or not model_status.ok:
+        return False
+    runtime.engine.set_default(build_text_prompt(list(_default_classes()), runtime.settings.model))
+    return True
 
 
 def _backend_running() -> bool:
@@ -578,6 +622,8 @@ def main(argv: list[str] | None = None) -> None:
     say(f"  YOLO_OFFLINE={os.environ['YOLO_OFFLINE']} YOLO_AUTOINSTALL={os.environ['YOLO_AUTOINSTALL']}")
     if not assets[settings.model].ok:
         say(f"WARNING: default model {settings.model} failed validation; Tab 1 detection is unavailable.")
+    if not all(assets[name].ok for name in TEXT_ASSETS):
+        say("NOTE: the text encoder files are missing or invalid; only teach-by-example (named boxes) works.")
     if not assets[HAND_LANDMARKER].ok:
         say("WARNING: hand_landmarker.task failed validation; Tab 2 gesture signals are unavailable.")
     if _backend_running():

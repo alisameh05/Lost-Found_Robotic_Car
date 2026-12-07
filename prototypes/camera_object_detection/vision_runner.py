@@ -1,13 +1,17 @@
-"""PROTOTYPE (unqualified Fixture): local YOLOE visual-prompt detection on the ESP32-CAM stream.
+"""PROTOTYPE (unqualified Fixture): local YOLOE detection of named classes on the ESP32-CAM stream.
 
 * Only the pinned local checkpoints ``yoloe-26s-seg.pt`` (default) and ``yoloe-26n-seg.pt`` are
   loaded, after an exact size + SHA-256 check, with ``YOLO_OFFLINE=true`` /
   ``YOLO_AUTOINSTALL=false`` and the per-thread network-denial guard active.
-* Only visual prompting (``YOLOEVPSegPredictor``) is used, so no CLIP text encoder is needed.
-  The reference image carries one or more named boxes; each distinct class name becomes one
-  class id (case-insensitive, first appearance first). The prompt is encoded once and later
-  frames reuse the cached visual-prompt embeddings. The checkpoints have no built-in vocabulary,
-  so nothing is detected until classes are set.
+* The checkpoints have no built-in vocabulary, so classes are always set by a prompt:
+  - **Text** (default): class names are tokenized locally (``clip_tokenizer``) and encoded by the
+    pinned local MobileCLIP2 text encoder (``mobileclip2_b.ts``, the encoder YOLOE-26 was trained
+    with), then passed through the model's own text head (``get_tpe``) and ``set_classes``. The
+    embeddings are cached per model + class list, and the encoder is freed right after use.
+    ``DEFAULT_CLASSES`` (the 80 COCO classes plus common lost items) is detected out of the box.
+  - **Visual** (teach by example): a reference image with one or more named boxes; each distinct
+    class name becomes one class id (case-insensitive, first appearance first), encoded once by
+    ``YOLOEVPSegPredictor``.
 * Inference runs at the ``MIN_CONF`` floor so the best score per class is reported even when it
   falls below the user threshold; only detections at or above the threshold are drawn.
 * ``VisionRunner`` runs inference on the newest ESP32-CAM frame only while Tab 1 is active.
@@ -29,9 +33,12 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+from clip_tokenizer import ALLOWED_NAME
 from local_assets import (
+    CLIP_VOCAB,
     GUARD,
     REPO_ROOT,
+    TEXT_ENCODER,
     YOLOE_MODELS,
     enforce_offline_env,
     verify_asset,
@@ -46,6 +53,25 @@ MIN_CONF, MAX_CONF = 0.05, 0.95
 MAX_LABEL = 40
 MAX_BOXES = 20
 MAX_CLASSES = 10
+MAX_TEXT_CLASSES = 150
+HINT_CLASSES = 10
+MAX_DETECTIONS = 100
+COCO_CLASSES = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
+    "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
+    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard",
+    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
+    "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
+    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard",
+    "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase",
+    "scissors", "teddy bear", "hair drier", "toothbrush",
+)
+LOST_ITEM_CLASSES = (
+    "keys", "wallet", "glasses", "sunglasses", "earbuds", "headphones", "wristwatch", "charger",
+    "id card", "notebook", "pen", "hat", "jacket", "shoe", "ring",
+)
+DEFAULT_CLASSES = COCO_CLASSES + LOST_ITEM_CLASSES
 FPS_WINDOW = 20
 JOIN_TIMEOUT = 5.0
 ULTRALYTICS_CONFIG_DIR = REPO_ROOT / ".local-runtime" / "prototype-ultralytics-config"
@@ -129,18 +155,43 @@ def filter_rows(
 
 @dataclass(frozen=True)
 class PromptSpec:
-    """One reference image with one or more boxes, each naming the class it shows."""
+    """Classes to detect: by name (``mode="text"``) or by named boxes on a reference image."""
 
-    reference_bgr: np.ndarray
+    reference_bgr: np.ndarray | None
     boxes: tuple[Box, ...]
     class_ids: tuple[int, ...]
     class_names: tuple[str, ...]
     model: str
     ref_size: tuple[int, int]
+    mode: str = "visual"
 
     @property
     def label(self) -> str:
         return ", ".join(self.class_names)
+
+
+def build_text_prompt(names: object, model: str) -> PromptSpec:
+    """Validate a list of class names (or one comma-separated string); duplicates (any case) merge."""
+    if isinstance(names, str):
+        names = names.split(",")
+    if not isinstance(names, (list, tuple)):
+        raise ValueError("classes must be a list of class names.")
+    seen: set[str] = set()
+    unique: list[str] = []
+    for raw in names:
+        if not str(raw or "").strip():
+            continue
+        name = normalize_class_name(raw)
+        if not ALLOWED_NAME.match(name):
+            raise ValueError(f"'{name}': class names may use only letters, digits, spaces, hyphens and apostrophes.")
+        if name.casefold() not in seen:
+            seen.add(name.casefold())
+            unique.append(name)
+    if not unique:
+        raise ValueError("Type at least one class name.")
+    if len(unique) > MAX_TEXT_CLASSES:
+        raise ValueError(f"Use at most {MAX_TEXT_CLASSES} class names.")
+    return PromptSpec(None, (), (), tuple(unique), model, (0, 0), mode="text")
 
 
 def build_prompt(
@@ -175,6 +226,8 @@ class Predictor(Protocol):
 
 
 LoadModel = Callable[[Path, str], Predictor]
+# (loaded model, class names) -> text positional embeddings for model.set_classes
+TextEncoder = Callable[[Any, tuple[str, ...]], Any]
 
 
 def _import_runtime() -> tuple[Any, Any, Any]:
@@ -187,7 +240,7 @@ def _import_runtime() -> tuple[Any, Any, Any]:
 
 
 class YoloeEngine:
-    """Thread-safe YOLOE visual-prompt engine; one loaded model at a time, nothing written to disk."""
+    """Thread-safe YOLOE text/visual-prompt engine; one loaded model at a time, nothing written to disk."""
 
     def __init__(
         self,
@@ -197,9 +250,12 @@ class YoloeEngine:
         vp_predictor: Any = None,
         device: str | None = None,
         verify: Callable[[Path, str], Path] = verify_asset,
+        text_encoder: TextEncoder | None = None,
     ) -> None:
         self.assets_dir = Path(assets_dir)
         self._load_model = load_model
+        self._text_encoder = text_encoder or self._encode_text
+        self._tpe_cache: dict[tuple[str, tuple[str, ...]], Any] = {}
         self._vp_predictor = vp_predictor
         self._device = device
         self._verify = verify
@@ -271,25 +327,59 @@ class YoloeEngine:
             with GUARD.deny():
                 assert self._load_model is not None
                 model = self._load_model(checkpoint, self._device or "cpu")
-                model.predict(
-                    source=spec.reference_bgr,
-                    refer_image=spec.reference_bgr,
-                    predictor=self._vp_predictor,
-                    visual_prompts={
-                        "bboxes": np.array(spec.boxes, dtype=np.float32),
-                        "cls": np.array(spec.class_ids, dtype=np.int64),
-                    },
-                    device=self._device, imgsz=IMAGE_SIZE, conf=MIN_CONF, verbose=False, save=False,
-                )
+                if spec.mode == "text":
+                    key = (spec.model, spec.class_names)
+                    tpe = self._tpe_cache.get(key)
+                    if tpe is None:
+                        tpe = self._text_encoder(model, spec.class_names)
+                        self._tpe_cache = {key: tpe}  # keep only the current class list
+                    model.set_classes(list(spec.class_names), _to_device(tpe, self._device))
+                else:
+                    model.predict(
+                        source=spec.reference_bgr,
+                        refer_image=spec.reference_bgr,
+                        predictor=self._vp_predictor,
+                        visual_prompts={
+                            "bboxes": np.array(spec.boxes, dtype=np.float32),
+                            "cls": np.array(spec.class_ids, dtype=np.int64),
+                        },
+                        device=self._device, imgsz=IMAGE_SIZE, conf=MIN_CONF, verbose=False, save=False,
+                    )
             if GUARD.attempt_count != before:
                 raise RuntimeError("YOLOE attempted network access while loading; refusing the model.")
             self.last_warmup_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             self._model, self._encoded, self.spec = model, True, spec
             return {
-                "model": spec.model, "device": self._device, "label": spec.label,
+                "model": spec.model, "device": self._device, "label": spec.label, "mode": spec.mode,
                 "classes": list(spec.class_names), "boxes": len(spec.boxes),
                 "ref_size": list(spec.ref_size), "warmup_ms": self.last_warmup_ms,
             }
+
+    def set_default(self, spec: PromptSpec) -> None:
+        """Keep ``spec`` as the classes to encode when Tab 1 runs, without loading anything now."""
+        with self._lock:
+            self._release_locked()
+            self.spec = spec
+
+    def _encode_text(self, model: Any, names: tuple[str, ...]) -> Any:
+        """Local MobileCLIP2 text features -> the model's own text head (``get_tpe``)."""
+        import torch
+        from clip_tokenizer import load_tokenizer
+
+        tokenizer = load_tokenizer(self._verify(self.assets_dir, CLIP_VOCAB))
+        encoder_path = self._verify(self.assets_dir, TEXT_ENCODER)
+        device = self._device or "cpu"
+        tokens = torch.tensor(tokenizer.tokenize(list(names)), dtype=torch.int32, device=device)
+        encoder = torch.jit.load(str(encoder_path), map_location=device)
+        try:
+            with torch.inference_mode():
+                feats = encoder(tokens).float()
+                tpe = model.model.model[-1].get_tpe(feats.reshape(1, len(names), -1))
+            return tpe.detach().cpu()
+        finally:
+            del encoder  # ~250 MB: not kept on the GPU; embeddings are cached instead
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
 
     def clear(self) -> None:
         with self._lock:
@@ -335,11 +425,17 @@ class YoloeEngine:
                 raise RuntimeError("YOLOE attempted network access during inference.")
             boxes = getattr(result, "boxes", None)
             rows = boxes.data.cpu().tolist() if boxes is not None else []
-            detections, best = filter_rows(rows, width, height, conf, self.spec.class_names)
+            names = self.spec.class_names
+            detections, best = filter_rows(rows, width, height, conf, names)
+            if self.spec.mode == "text":
+                # Long vocabularies: only the strongest classes in this frame.
+                top = sorted(best.items(), key=lambda item: item[1], reverse=True)[:HINT_CLASSES]
+                hint = dict(top)
+            else:
+                hint = {name: best.get(name, 0.0) for name in names}
             return {
                 "width": width, "height": height, "latency_ms": latency_ms,
-                "detections": detections,
-                "best": {name: best.get(name, 0.0) for name in self.spec.class_names},
+                "detections": detections[:MAX_DETECTIONS], "best": hint,
             }
 
     def status(self) -> dict[str, Any]:
@@ -354,7 +450,7 @@ class YoloeEngine:
             "cpu_fallback": device == "cpu" and self.cuda_available is False,
             "loaded": self._model is not None,
             "target": None if spec is None else {
-                "model": spec.model, "label": spec.label, "classes": list(spec.class_names),
+                "model": spec.model, "mode": spec.mode, "label": spec.label, "classes": list(spec.class_names),
                 "boxes": [
                     {"xyxy": [round(v, 1) for v in box], "class_id": cid, "label": spec.class_names[cid]}
                     for box, cid in zip(spec.boxes, spec.class_ids, strict=True)
@@ -363,6 +459,11 @@ class YoloeEngine:
             },
             "warmup_ms": self.last_warmup_ms,
         }
+
+
+def _to_device(tensor: Any, device: str | None) -> Any:
+    to = getattr(tensor, "to", None)
+    return to(device) if callable(to) and device else tensor
 
 
 class FrameSource(Protocol):
@@ -491,7 +592,7 @@ class VisionRunner:
                 try:
                     self.engine.set_prompt(spec)
                 except Exception as exc:  # noqa: BLE001 - reported to the UI
-                    self._set_state("error", f"Re-encoding the target failed: {exc}")
+                    self._set_state("error", f"Encoding the classes failed: {exc}")
                     stop.wait(1.0)
                     continue
             frame = self.camera.latest()

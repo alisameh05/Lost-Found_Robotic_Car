@@ -9,7 +9,7 @@ the repository-provisioned model files.
 
 | Tab | Hardware | What it does |
 | --- | --- | --- |
-| **1 · ESP32-CAM + YOLOE** | ESP32-CAM (OV2640) on the LAN: `:81/stream` MJPEG and `/capture` | Grab a live frame or upload a JPEG/PNG, then for each object type a **class name** and drag a tight box around it (up to 20 boxes, 10 classes; the same name on several boxes gives one class more examples). Choose `yoloe-26s-seg.pt` (default) or `yoloe-26n-seg.pt` and a confidence (default `0.25`), then **Set Classes**. Live detections are drawn over the stream in a per-class colour with the class name and confidence, plus camera FPS, inference FPS, latency and device. A hint shows each class's best score in the latest frame, also when it is below the threshold (for example `keys 0.18 below 0.25`). |
+| **1 · ESP32-CAM + YOLOE** | ESP32-CAM (OV2640) on the LAN: `:81/stream` MJPEG and `/capture` | **Detects objects with their class names as soon as the tab starts**: a default list of the 80 everyday COCO classes plus common lost items (keys, wallet, glasses, earbuds, headphones, wristwatch, charger, id card, …). Edit the comma-separated list and press **Detect these classes** for any names you like. Optional **teach by example**: grab a frame or upload a JPEG/PNG, name a class, drag a tight box around it (up to 20 boxes, 10 classes), then **Set Classes from boxes**. Choose `yoloe-26s-seg.pt` (default) or `yoloe-26n-seg.pt` and a confidence (default `0.25`). Live detections are drawn in a per-class colour with the class name and confidence, plus camera FPS, inference FPS, latency and device. A hint shows the best scores in the latest frame, also below the threshold (for example `keys 0.18 below 0.25`). |
 | **2 · Webcam gesture signals** | Laptop DirectShow webcam | Hand Landmarker (`hand_landmarker.task`) + `backend.app.gestures` emit stabilized signals: 1 finger → `1`, 2 → `2`, 3 → `3`, 4 → `4`; fist, 5 fingers, no hand, two hands, an unclear/border pose or a pose still stabilizing → `0` / STOP. Mirrored preview, signal cards and a live SSE event log. |
 
 Only the **active** tab's camera and inference loop run. `POST /api/tab` stops the other tab first:
@@ -47,18 +47,33 @@ Do not run this at the same time as the real backend (both would open the same w
 | `yoloe-26s-seg.pt` (default) | 31,072,171 | `48f24206bc8680d60cbbfa296b0140da849669b9515058b72f5a945142df0654` |
 | `yoloe-26n-seg.pt` (optional) | 11,710,443 | `1741c1f8da3cea47e2c01829c334a50dc0b9bbd05e685b90a3ce84fae32c8c1b` |
 | `hand_landmarker.task` | 7,819,105 | `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1` |
+| `mobileclip2_b.ts` (class names) | 253,794,476 | `35d7f213e4d75f38514e4656ad3cb91158bd33e3805d8ac349f23b186f66982f` |
+| `bpe_simple_vocab_16e6.txt.gz` (class names) | 1,356,917 | `924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a` |
+
+The last two are not provided by `experimentsision\setup.ps1`. Provision them once (the only
+network step; everything afterwards is offline), then check the hashes against the table:
+
+```powershell
+curl.exe -fL -o .local-runtimessets\mobileclip2_b.ts https://github.com/ultralytics/assets/releases/download/v8.4.0/mobileclip2_b.ts
+curl.exe -fL -o .local-runtimessetspe_simple_vocab_16e6.txt.gz https://raw.githubusercontent.com/openai/CLIP/main/clip/bpe_simple_vocab_16e6.txt.gz
+```
+
+Without them Tab 1 still works, but only by example (named boxes).
 
 - `run.ps1` and the server both check exact size and SHA-256 before anything is loaded. A model
   that fails is not selectable.
 - `YOLO_OFFLINE=true` and `YOLO_AUTOINSTALL=false` are set before Ultralytics is imported.
 - Model loading and inference run under a per-thread network-denial audit hook. A model that tries
   to connect is refused.
-- Only YOLOE **visual prompting** (`YOLOEVPSegPredictor`) is used, so no CLIP text encoder is
-  needed. The named boxes are encoded once and the cached embeddings are reused on every live
-  frame. Runs on `cuda:0` when available; a CPU fallback is shown in the UI.
-- These checkpoints have **no built-in vocabulary**: nothing is detected until classes are set.
-  Matches are strongest on the same scene; an object photographed elsewhere usually scores lower
-  (watch the best-score hint and lower the threshold, or grab the reference from the ESP32-CAM).
+- The YOLOE-26 checkpoints have **no built-in vocabulary**; classes always come from a prompt:
+  - **By name** (default): `clip_tokenizer.py` (stdlib-only CLIP BPE tokenizer for ASCII class
+    names) and the local `mobileclip2_b.ts` (the text encoder YOLOE-26 was trained with,
+    `text_model: mobileclip2:b`) produce text features, the model's own text head turns them into
+    class embeddings and `set_classes` installs them. The embeddings are cached per model + list and
+    the 250 MB encoder is freed right after encoding. No `clip`/`ftfy` package is installed.
+  - **By example**: `YOLOEVPSegPredictor` encodes the named boxes once. Matches are strongest on
+    the same scene; an object photographed elsewhere usually scores lower.
+- Runs on `cuda:0` when available; a CPU fallback is shown in the UI.
 
 ## API (127.0.0.1 only; foreign `Host`/`Origin` are refused)
 
@@ -70,8 +85,8 @@ Do not run this at the same time as the real backend (both would open the same w
 | `GET` | `/stream/robot` | Re-served ESP32-CAM MJPEG (Tab 1 only; the server is the single stream consumer) |
 | `GET` | `/api/vision/snapshot` | A live frame (newest stream frame, else `/capture`) |
 | `POST` | `/api/vision/camera` | `{"base_url"}`: change the ESP32-CAM URL |
-| `POST` | `/api/vision/target` | `{"image_base64", "boxes": [{"roi": [x, y, w, h], "label"}, ...], "model", "conf"}`; equal labels (any case) share one class. The older single `"roi"` + `"label"` body is still accepted. |
-| `POST` | `/api/vision/target/clear` | Clear the classes |
+| `POST` | `/api/vision/target` | By name: `{"mode": "text", "classes": ["cup", "keys", ...], "model", "conf"}` (or `"classes": "cup, keys"`; up to 150 names of letters, digits, spaces, `-`, `'`). By example: `{"image_base64", "boxes": [{"roi": [x, y, w, h], "label"}, ...], "model", "conf"}`; equal labels (any case) share one class; a single `"roi"` + `"label"` is still accepted. |
+| `POST` | `/api/vision/target/clear` | Stop detecting (until classes are set again) |
 | `POST` | `/api/vision/settings` | `{"conf"}`: live confidence threshold |
 | `GET` | `/stream/webcam` | Mirrored webcam preview (Tab 2 only) |
 | `GET` | `/api/gestures/events` | SSE stream of signal changes (`event: signal`) |
@@ -83,7 +98,9 @@ Do not run this at the same time as the real backend (both would open the same w
 - `camera_stream.py`: single-consumer ESP32-CAM MJPEG reader. It handles `Content-Length`,
   boundary-scanned and chunked parts, keeps only the newest frame and reconnects with bounded backoff.
 - `lan.py`: LAN-only URL validation; the host is pinned to the resolved private IP.
-- `vision_runner.py`: YOLOE visual-prompt engine and the Tab 1 inference loop.
+- `vision_runner.py`: YOLOE engine (class names or named boxes), the default class list and the
+  Tab 1 inference loop.
+- `clip_tokenizer.py`: stdlib-only CLIP BPE tokenizer for class names (pinned local vocabulary).
 - `gesture_signals.py`: Tab 2 capture and recognition threads that emit direct signals.
 - `local_assets.py`: pinned asset manifest, SHA-256 checks, offline environment and network guard.
 - `tests/`: hardware-free tests with in-test fakes (no camera, webcam, GPU or model files).
