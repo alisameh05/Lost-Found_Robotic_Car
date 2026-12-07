@@ -62,7 +62,8 @@ class FakeRunner:
 
     def set_prompt(self, spec):
         self.specs.append(spec)
-        return {"model": spec.model, "device": "cpu", "label": spec.label, "warmup_ms": 1.0}
+        return {"model": spec.model, "device": "cpu", "label": spec.label, "classes": list(spec.class_names),
+                "boxes": len(spec.boxes), "warmup_ms": 1.0}
 
     def clear(self):
         self.calls.append("runner.clear")
@@ -304,7 +305,8 @@ def test_target_requires_tab_one_and_validates_input(live):
     response, data = call(port, "POST", "/api/vision/target", body)
     assert response.status == 200, data
     spec = rt.runner.specs[-1]
-    assert spec.label == "keys" and spec.roi_xyxy == (8.0, 8.0, 38.0, 38.0) and spec.ref_size == (64, 48)
+    # Legacy single roi/label body: one class.
+    assert spec.class_names == ("keys",) and spec.boxes == ((8.0, 8.0, 38.0, 38.0),) and spec.ref_size == (64, 48)
     assert rt.runner.conf == 0.4
     response, _ = call(port, "POST", "/api/vision/target", {**body, "model": "yoloe-26n-seg.pt"})
     assert response.status == 400  # failed validation: not selectable
@@ -314,6 +316,24 @@ def test_target_requires_tab_one_and_validates_input(live):
     assert response.status == 400
     response, _ = call(port, "POST", "/api/vision/target", {**body, "image_base64": "data:image/png;base64,!!!"})
     assert response.status == 400
+
+
+def test_target_accepts_several_named_boxes(live):
+    port, rt, _ = live
+    rt.activate("vision")
+    body = {"image_base64": png_data_url(), "model": "yoloe-26s-seg.pt",
+            "boxes": [{"roi": [2, 2, 20, 20], "label": "keys"}, {"roi": [30, 10, 20, 20], "label": "phone"},
+                      {"roi": [10, 25, 15, 15], "label": "KEYS"}]}
+    response, data = call(port, "POST", "/api/vision/target", body)
+    assert response.status == 200, data
+    reply = json.loads(data)
+    assert reply["classes"] == ["keys", "phone"] and reply["boxes"] == 3
+    spec = rt.runner.specs[-1]
+    assert spec.class_ids == (0, 1, 0) and spec.boxes[1] == (30.0, 10.0, 50.0, 30.0)
+    for bad in ([], "keys", [{"roi": [2, 2, 20, 20], "label": ""}], [{"roi": [2, 2, 20, 20]}], ["box"],
+                [{"roi": [0, 0, 1, 1], "label": "keys"}]):
+        response, data = call(port, "POST", "/api/vision/target", {**body, "boxes": bad})
+        assert response.status == 400, (bad, data)
 
 
 def test_settings_clear_camera_and_event_clear_routes(live):

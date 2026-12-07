@@ -55,6 +55,12 @@
     #refCanvas { width: 100%; background: #070b11; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; touch-action: none; }
     input[type=range] { width: 160px; }
     .dets { font-family: Consolas, monospace; font-size: 12px; color: var(--accent); max-height: 120px; overflow: auto; }
+    .hint { font-size: 13px; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border); }
+    .hint .below { color: var(--warn); }
+    .boxlist { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+    .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 4px 3px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); }
+    .chip i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+    .chip button { padding: 0 6px; font-size: 12px; line-height: 16px; border-radius: 999px; }
     .signals { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
     .sig { border: 2px solid var(--border); border-radius: 12px; background: var(--panel-2); padding: 14px 6px; text-align: center; transition: all .12s; }
     .sig b { display: block; font-size: 40px; line-height: 1; }
@@ -108,43 +114,47 @@
             <button id="camBtn" type="button">Connect</button>
             <span class="muted" id="camMsg"></span>
           </div>
+          <div class="hint" id="scoreHint" style="display:none;"></div>
           <div class="muted" id="visionMsg"></div>
           <div class="dets" id="detList"></div>
         </section>
       </div>
       <div>
         <section class="card">
-          <h2>Reference photo + ROI visual prompt</h2>
+          <h2>Reference photo + named class boxes</h2>
           <div class="row">
             <button id="grabBtn" class="primary" type="button">Grab ESP32-CAM frame</button>
             <label class="primary" style="cursor:pointer; padding: 6px 12px; border: 1px solid #0369a1; border-radius: 7px; font-size: 13px;">
               Upload photo<input id="uploadInput" type="file" accept="image/jpeg,image/png" style="display:none;" />
             </label>
+          </div>
+          <div class="row">
+            <label for="labelInput">Class name</label>
+            <input id="labelInput" type="text" value="object" maxlength="40" style="max-width: 150px;" />
             <button id="centerBtn" type="button">Center box</button>
+            <button id="undoBtn" type="button">Undo box</button>
+            <button id="clearBoxesBtn" type="button">Clear boxes</button>
           </div>
           <canvas id="refCanvas" width="320" height="240"></canvas>
+          <div class="boxlist" id="boxList"></div>
           <div class="row">
             <label for="modelSelect">Model</label>
             <select id="modelSelect"></select>
-            <label for="labelInput">Label</label>
-            <input id="labelInput" type="text" value="target" maxlength="40" style="max-width: 130px;" />
-          </div>
-          <div class="row">
             <label for="confRange">Confidence ≥</label>
             <input id="confRange" type="range" min="0.05" max="0.95" step="0.01" value="0.25" />
             <b id="confValue">0.25</b>
           </div>
           <div class="row">
-            <button id="setTargetBtn" class="primary" type="button" disabled>Set Target</button>
-            <button id="clearTargetBtn" type="button">Clear Target</button>
+            <button id="setTargetBtn" class="primary" type="button" disabled>Set Classes</button>
+            <button id="clearTargetBtn" type="button">Clear Classes</button>
           </div>
-          <div class="muted" id="refMsg">Grab a frame or upload a photo, drag a tight box around the object, then press “Set Target”.</div>
+          <div class="muted" id="refMsg">Grab a frame or upload a photo. Type a class name, drag a tight box around that object, repeat for other objects, then press “Set Classes”.</div>
         </section>
         <section class="card">
           <h2>Detector</h2>
           <div class="kv">
             <span>Runtime</span><span id="vRuntime">–</span>
-            <span>Target</span><span id="vTarget">–</span>
+            <span>Classes</span><span id="vTarget">–</span>
             <span>Runner</span><span id="vRunner">–</span>
             <span>Stream</span><span id="vStream">–</span>
             <span>Capture</span><span id="vCapture">–</span>
@@ -201,8 +211,19 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
-    const ui = { tab: null, switching: false, roi: null, refImg: null, refDataUrl: null, dragging: false, start: null,
+    const ui = { tab: null, switching: false, boxes: [], draft: null, refImg: null, refDataUrl: null, dragging: false, start: null,
                  status: null, modelsLoaded: false, confDirty: 0 };
+    const MAX_BOXES = 20, MAX_CLASSES = 10, MIN_BOX = 4;
+    const PALETTE = ["#22c55e", "#38bdf8", "#f59e0b", "#e879f9", "#f87171", "#a3e635", "#fb923c", "#2dd4bf", "#c084fc", "#facc15"];
+    const colorAt = (i) => PALETTE[((i % PALETTE.length) + PALETTE.length) % PALETTE.length];
+    // Class ids follow the server's build_prompt: case-insensitive names in order of first appearance.
+    function classOrder(boxes) {
+      const order = [];
+      for (const b of boxes) if (!order.some((n) => n.toLowerCase() === b.label.toLowerCase())) order.push(b.label);
+      return order;
+    }
+    const classIndex = (order, label) => order.findIndex((n) => n.toLowerCase() === label.toLowerCase());
+    const escapeText = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
     function pill(el, text, cls) { el.textContent = text; el.className = "pill" + (cls ? " " + cls : ""); }
     async function post(path, body) {
@@ -284,15 +305,33 @@
       $("stDevice").textContent = eng.device ? (eng.cpu_fallback ? "CPU*" : eng.device) : "–";
       $("stDets").textContent = run.last ? run.last.detections.length : "–";
       $("vRuntime").textContent = `${eng.runtime}${eng.runtime_error ? " — " + eng.runtime_error : ""}${eng.cpu_fallback ? " (CUDA unavailable: CPU fallback)" : ""}`;
-      $("vTarget").textContent = eng.target ? `${eng.target.label} · ${eng.target.model} · ROI ${eng.target.roi_xyxy.map((n) => Math.round(n)).join(",")}` : "none";
+      const tgt = eng.target;
+      $("vTarget").textContent = tgt ? `${(tgt.classes || []).join(", ")} · ${tgt.model} · ${(tgt.boxes || []).length} box(es)` : "none";
       $("vRunner").textContent = run.error ? `${run.state}: ${run.error}` : `${run.state} · ${run.frames_scanned} frames · conf ≥ ${(+run.conf).toFixed(2)}`;
       $("vStream").textContent = `${cam.url || "–"} · ${cam.connected ? "connected" : "not connected"} · ${cam.frames} frames`;
       $("vCapture").textContent = v.capture_url || "–";
-      $("visionMsg").textContent = eng.target ? "" : "No target: set a reference ROI to start detecting.";
-      const dets = run.last ? run.last.detections : [];
+      $("visionMsg").textContent = tgt ? "" : "No classes set: draw one or more named boxes on a reference photo, then press “Set Classes”.";
+      const live = tgt && run.last && run.state === "running" ? run.last : null;
+      const dets = live ? live.detections : [];
       $("detList").textContent = dets.map((d, i) => `#${i + 1} ${d.label} ${d.score.toFixed(2)} [${Math.round(d.x1)},${Math.round(d.y1)},${Math.round(d.x2)},${Math.round(d.y2)}]`).join("\n");
       $("detList").style.whiteSpace = "pre";
-      drawOverlay(eng.target && run.last && run.state === "running" ? run.last : null);
+      renderScoreHint(tgt, live, +run.conf);
+      drawOverlay(live);
+    }
+
+    // Best score per class in the latest frame, even below the threshold, so weak matches are visible.
+    function renderScoreHint(tgt, live, conf) {
+      const el = $("scoreHint");
+      if (!tgt || !live || !live.best) { el.style.display = "none"; el.innerHTML = ""; return; }
+      const parts = (tgt.classes || []).map((name, i) => {
+        const score = live.best[name];
+        const color = colorAt(i);
+        if (score === undefined || score === null || score <= 0) return `<span style="color:${color}">${escapeText(name)}</span> <span class="below">not seen</span>`;
+        const below = score < conf;
+        return `<span style="color:${color}">${escapeText(name)}</span> ${score.toFixed(2)}${below ? ` <span class="below">below ${conf.toFixed(2)}</span>` : " ✓"}`;
+      });
+      el.innerHTML = "Best score this frame: " + parts.join(" · ");
+      el.style.display = "block";
     }
 
     function drawOverlay(last) {
@@ -305,10 +344,11 @@
       ctx.font = "bold 13px Segoe UI";
       for (const d of last.detections) {
         const x = d.x1 * sx, y = d.y1 * sy, w = (d.x2 - d.x1) * sx, h = (d.y2 - d.y1) * sy;
-        ctx.strokeStyle = "#22c55e"; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+        const color = colorAt(Number.isInteger(d.class_id) ? d.class_id : 0);
+        ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
         const text = `${d.label} ${(d.score * 100).toFixed(0)}%`;
         const tw = ctx.measureText(text).width + 8, ty = Math.max(0, y - 18);
-        ctx.fillStyle = "#22c55e"; ctx.fillRect(x, ty, tw, 18);
+        ctx.fillStyle = color; ctx.fillRect(x, ty, tw, 18);
         ctx.fillStyle = "#05080c"; ctx.fillText(text, x + 4, ty + 13);
       }
     }
@@ -362,26 +402,85 @@
       ctx.clearRect(0, 0, c.width, c.height);
       if (ui.refImg) ctx.drawImage(ui.refImg, 0, 0, c.width, c.height);
       else { ctx.fillStyle = "#070b11"; ctx.fillRect(0, 0, c.width, c.height); ctx.fillStyle = "#64748b"; ctx.font = "13px Segoe UI"; ctx.fillText("Grab a frame or upload a photo", 70, c.height / 2); }
-      if (ui.roi) { const [x, y, w, h] = ui.roi; const lw = Math.max(2, c.width / 200); ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = lw; ctx.strokeRect(x, y, w, h); ctx.fillStyle = "rgba(245,158,11,.14)"; ctx.fillRect(x, y, w, h); }
+      const order = classOrder(ui.boxes), lw = Math.max(2, c.width / 200);
+      ctx.font = `bold ${Math.max(12, Math.round(c.width / 45))}px Segoe UI`;
+      const paint = (roi, label, color, dashed) => {
+        const [x, y, w, h] = roi;
+        ctx.setLineDash(dashed ? [6, 4] : []); ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.strokeRect(x, y, w, h);
+        ctx.globalAlpha = 0.14; ctx.fillStyle = color; ctx.fillRect(x, y, w, h); ctx.globalAlpha = 1;
+        const th = Math.max(16, Math.round(c.width / 36)), tw = ctx.measureText(label).width + 8, ty = Math.max(0, y - th);
+        ctx.fillStyle = color; ctx.fillRect(x, ty, tw, th); ctx.fillStyle = "#05080c"; ctx.fillText(label, x + 4, ty + th - 4);
+      };
+      ui.boxes.forEach((b) => paint(b.roi, b.label, colorAt(classIndex(order, b.label)), false));
+      if (ui.draft) {
+        const label = currentLabel(), idx = classIndex(order, label);
+        paint(ui.draft, label, colorAt(idx >= 0 ? idx : order.length), true);
+      }
+      ctx.setLineDash([]);
+    }
+    // Same normalization as the server's normalize_class_name (collapse whitespace, 40 chars).
+    function currentLabel() { return ($("labelInput").value || "").replace(/\s+/g, " ").trim().slice(0, 40) || "object"; }
+    function renderBoxes() {
+      const order = classOrder(ui.boxes), list = $("boxList");
+      list.innerHTML = "";
+      ui.boxes.forEach((b, i) => {
+        const chip = document.createElement("span"); chip.className = "chip";
+        const sw = document.createElement("i"); sw.style.background = colorAt(classIndex(order, b.label));
+        const txt = document.createElement("span"); txt.textContent = `${b.label} [${b.roi.join(",")}]`;
+        const del = document.createElement("button"); del.type = "button"; del.textContent = "×"; del.title = "Remove this box";
+        del.onclick = () => { ui.boxes.splice(i, 1); renderBoxes(); };
+        chip.append(sw, txt, del); list.appendChild(chip);
+      });
+      $("setTargetBtn").disabled = !(ui.refDataUrl && ui.boxes.length);
+      $("undoBtn").disabled = $("clearBoxesBtn").disabled = !ui.boxes.length;
+      drawRef();
+    }
+    // Returns an error message, or "" when the box was added.
+    function addBox(roi) {
+      const [, , w, h] = roi;
+      if (w < MIN_BOX || h < MIN_BOX) return "That box is too small: drag a larger box around the object.";
+      if (ui.boxes.length >= MAX_BOXES) return `At most ${MAX_BOXES} boxes.`;
+      const label = currentLabel(), order = classOrder(ui.boxes);
+      if (classIndex(order, label) < 0 && order.length >= MAX_CLASSES) return `At most ${MAX_CLASSES} different class names.`;
+      ui.boxes.push({ roi, label }); renderBoxes();
+      return "";
     }
     function loadRef(dataUrl) {
       const img = new Image();
       img.onload = () => {
-        ui.refDataUrl = dataUrl; ui.refImg = img;
+        ui.refDataUrl = dataUrl; ui.refImg = img; ui.boxes = []; ui.draft = null;
         const c = $("refCanvas"); c.width = img.width; c.height = img.height;
-        centerBox(); $("setTargetBtn").disabled = false;
-        $("refMsg").textContent = `Reference ${img.width}×${img.height}. Drag a tight box around the object, then press “Set Target”.`;
+        renderBoxes();
+        $("refMsg").textContent = `Reference ${img.width}×${img.height}. Type a class name and drag a tight box around that object; repeat for each object, then press “Set Classes”.`;
       };
       img.onerror = () => { $("refMsg").textContent = "Could not read that image."; };
       img.src = dataUrl;
     }
-    function centerBox() { if (!ui.refImg) return; const c = $("refCanvas"); ui.roi = [Math.round(c.width * .25), Math.round(c.height * .25), Math.round(c.width * .5), Math.round(c.height * .5)]; drawRef(); }
+    function centerBox() {
+      if (!ui.refImg) { $("refMsg").textContent = "Grab a frame or upload a photo first."; return; }
+      const c = $("refCanvas");
+      const err = addBox([Math.round(c.width * .25), Math.round(c.height * .25), Math.round(c.width * .5), Math.round(c.height * .5)]);
+      if (err) $("refMsg").textContent = err;
+    }
     function pt(evt) { const c = $("refCanvas"), r = c.getBoundingClientRect(); return [Math.max(0, Math.min(c.width, (evt.clientX - r.left) / r.width * c.width)), Math.max(0, Math.min(c.height, (evt.clientY - r.top) / r.height * c.height))]; }
     const rc = $("refCanvas");
-    rc.addEventListener("pointerdown", (e) => { if (!ui.refImg) return; ui.dragging = true; ui.start = pt(e); rc.setPointerCapture(e.pointerId); });
-    rc.addEventListener("pointermove", (e) => { if (!ui.dragging) return; const [cx, cy] = pt(e), [sx, sy] = ui.start; ui.roi = [Math.round(Math.min(sx, cx)), Math.round(Math.min(sy, cy)), Math.round(Math.abs(cx - sx)), Math.round(Math.abs(cy - sy))]; drawRef(); });
-    rc.addEventListener("pointerup", () => { ui.dragging = false; });
+    rc.addEventListener("pointerdown", (e) => { if (!ui.refImg) return; ui.dragging = true; ui.start = pt(e); ui.draft = null; rc.setPointerCapture(e.pointerId); });
+    rc.addEventListener("pointermove", (e) => { if (!ui.dragging) return; const [cx, cy] = pt(e), [sx, sy] = ui.start; ui.draft = [Math.round(Math.min(sx, cx)), Math.round(Math.min(sy, cy)), Math.round(Math.abs(cx - sx)), Math.round(Math.abs(cy - sy))]; drawRef(); });
+    const endDrag = () => {
+      if (!ui.dragging) return;
+      ui.dragging = false;
+      const draft = ui.draft; ui.draft = null;
+      if (!draft) { drawRef(); return; }
+      const err = addBox(draft);
+      if (err) { $("refMsg").textContent = err; drawRef(); }
+      else $("refMsg").textContent = `${ui.boxes.length} box(es), ${classOrder(ui.boxes).length} class(es). Add more or press “Set Classes”.`;
+    };
+    rc.addEventListener("pointerup", endDrag);
+    rc.addEventListener("pointercancel", () => { ui.dragging = false; ui.draft = null; drawRef(); });
     $("centerBtn").onclick = centerBox;
+    $("undoBtn").onclick = () => { ui.boxes.pop(); renderBoxes(); };
+    $("clearBoxesBtn").onclick = () => { ui.boxes = []; renderBoxes(); };
+    $("labelInput").oninput = () => { if (ui.draft) drawRef(); };
     $("uploadInput").onchange = (e) => { const f = e.target.files && e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => loadRef(r.result); r.readAsDataURL(f); e.target.value = ""; };
     $("grabBtn").onclick = async () => {
       try {
@@ -392,19 +491,19 @@
       } catch (e) { $("refMsg").textContent = e.message; }
     };
     $("setTargetBtn").onclick = async () => {
-      if (!ui.refDataUrl || !ui.roi) return;
+      if (!ui.refDataUrl || !ui.boxes.length) return;
       $("setTargetBtn").disabled = true; $("refMsg").textContent = "Loading the local model and encoding the visual prompt…";
       try {
-        const r = await post("/api/vision/target", { image_base64: ui.refDataUrl, roi: ui.roi, model: $("modelSelect").value,
-                                                     label: $("labelInput").value.trim() || "target", conf: +$("confRange").value });
-        $("refMsg").textContent = `Target “${r.label}” set (${r.model} on ${r.device}, prompt encoded once in ${r.warmup_ms} ms).`;
+        const r = await post("/api/vision/target", { image_base64: ui.refDataUrl, boxes: ui.boxes.map((b) => ({ roi: b.roi, label: b.label })),
+                                                     model: $("modelSelect").value, conf: +$("confRange").value });
+        $("refMsg").textContent = `Classes ${(r.classes || []).map((n) => `“${n}”`).join(", ")} set from ${r.boxes} box(es) (${r.model} on ${r.device}, prompt encoded in ${r.warmup_ms} ms).`;
       } catch (e) { $("refMsg").textContent = e.message; }
-      $("setTargetBtn").disabled = false; poll();
+      $("setTargetBtn").disabled = !(ui.refDataUrl && ui.boxes.length); poll();
     };
-    $("clearTargetBtn").onclick = async () => { try { await post("/api/vision/target/clear"); $("refMsg").textContent = "Target cleared."; } catch (e) { $("refMsg").textContent = e.message; } poll(); };
+    $("clearTargetBtn").onclick = async () => { try { await post("/api/vision/target/clear"); $("refMsg").textContent = "Classes cleared: detection stopped until you set classes again."; } catch (e) { $("refMsg").textContent = e.message; } poll(); };
 
     // ---- boot -------------------------------------------------------------------------------
-    drawRef(); connectEvents(); poll(); setInterval(poll, 200);
+    renderBoxes(); connectEvents(); poll(); setInterval(poll, 200);
   </script>
 </body>
 </html>

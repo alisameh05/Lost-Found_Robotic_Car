@@ -21,9 +21,11 @@ from vision_runner import (
     PromptSpec,
     VisionRunner,
     YoloeEngine,
+    build_prompt,
     clamp_conf,
     decode_image,
     filter_rows,
+    normalize_class_name,
     roi_to_xyxy,
 )
 
@@ -123,9 +125,43 @@ def test_filter_rows_applies_threshold_class_and_bounds():
         [-5, -5, 500, 500, 0.5, 0], # clamped
         [5, 5, 5, 9, 0.8, 0],       # empty box
     ]
-    out = filter_rows(rows, 64, 48, 0.25, "keys")
+    out, best = filter_rows(rows, 64, 48, 0.25, ("keys",))
     assert [d["score"] for d in out] == [0.9, 0.5]
-    assert out[1] == {"x1": 0.0, "y1": 0.0, "x2": 64.0, "y2": 48.0, "score": 0.5, "label": "keys"}
+    assert out[1] == {"x1": 0.0, "y1": 0.0, "x2": 64.0, "y2": 48.0, "score": 0.5, "label": "keys", "class_id": 0}
+    assert best == {"keys": 0.9}  # class 1 is outside the prompt and ignored
+
+
+def test_filter_rows_names_each_class_and_reports_best_scores_below_the_threshold():
+    rows = [
+        [1, 1, 20, 20, 0.7, 1],
+        [2, 2, 30, 30, 0.18, 0],      # weak "keys": hidden but reported as the best score
+        [3, 3, 9, 9, 0.12, 0],
+        [0, 0, 5, 5, float("nan"), 1],  # non-finite: skipped
+        [0, 0, 5, 5, 0.99, 7],        # unknown class id: skipped
+    ]
+    out, best = filter_rows(rows, 64, 48, 0.25, ("keys", "phone"))
+    assert [(d["label"], d["class_id"], d["score"]) for d in out] == [("phone", 1, 0.7)]
+    assert best == {"keys": 0.18, "phone": 0.7}
+
+
+def test_build_prompt_merges_class_names_and_validates_boxes():
+    ref = np.zeros((48, 64, 3), dtype=np.uint8)
+    p = build_prompt(ref, 64, 48, [([1, 1, 10, 10], "Keys"), ([20, 5, 10, 10], " phone  case "),
+                                   ([30, 30, 8, 8], "keys")], "yoloe-26s-seg.pt")
+    assert p.class_names == ("Keys", "phone case") and p.class_ids == (0, 1, 0)
+    assert p.boxes[1] == (20.0, 5.0, 30.0, 15.0) and p.ref_size == (64, 48)
+    assert p.label == "Keys, phone case"
+    with pytest.raises(ValueError, match="at least one"):
+        build_prompt(ref, 64, 48, [], "yoloe-26s-seg.pt")
+    with pytest.raises(ValueError, match="class name"):
+        build_prompt(ref, 64, 48, [([1, 1, 10, 10], "   ")], "yoloe-26s-seg.pt")
+    with pytest.raises(ValueError, match=r"\[x, y, w, h\]"):
+        build_prompt(ref, 64, 48, [("1,1,10,10", "keys")], "yoloe-26s-seg.pt")
+    with pytest.raises(ValueError, match="at most 20 boxes"):
+        build_prompt(ref, 64, 48, [([1, 1, 10, 10], "a")] * 21, "yoloe-26s-seg.pt")
+    with pytest.raises(ValueError, match="at most 10 different"):
+        build_prompt(ref, 64, 48, [([1, 1, 10, 10], f"c{i}") for i in range(11)], "yoloe-26s-seg.pt")
+    assert normalize_class_name("x" * 60) == "x" * 40
 
 
 # --- YoloeEngine with a fake local model ---------------------------------------------------
@@ -182,7 +218,34 @@ def make_engine(tmp_path, rows=None, network=False):
 
 def spec(model="yoloe-26s-seg.pt"):
     ref = np.zeros((48, 64, 3), dtype=np.uint8)
-    return PromptSpec(ref, (8.0, 8.0, 40.0, 40.0), model, "keys", (64, 48))
+    return PromptSpec(ref, ((8.0, 8.0, 40.0, 40.0),), (0,), ("keys",), model, (64, 48))
+
+
+def test_engine_encodes_several_named_classes_and_labels_detections(tmp_path):
+    rows = [[1, 1, 20, 20, 0.8, 1], [2, 2, 30, 30, 0.2, 0], [3, 3, 9, 9, 0.6, 2]]
+    engine, loaded, _ = make_engine(tmp_path, rows=rows)
+    ref = np.zeros((48, 64, 3), dtype=np.uint8)
+    p = build_prompt(ref, 64, 48, [([1, 1, 10, 10], "keys"), ([20, 5, 10, 10], "phone"),
+                                   ([30, 30, 8, 8], "Keys"), ([40, 2, 10, 10], "bottle")], "yoloe-26s-seg.pt")
+    result = engine.set_prompt(p)
+    vp = loaded[0][2].calls[0]["visual_prompts"]
+    assert vp["cls"].tolist() == [0, 1, 0, 2] and len(vp["bboxes"]) == 4
+    assert result["classes"] == ["keys", "phone", "bottle"] and result["boxes"] == 4
+    out = engine.detect(np.zeros((48, 64, 3), np.uint8), 64, 48, 0.25)
+    assert [(d["label"], d["class_id"]) for d in out["detections"]] == [("phone", 1), ("bottle", 2)]
+    assert out["best"] == {"keys": 0.2, "phone": 0.8, "bottle": 0.6}
+    target = engine.status()["target"]
+    assert target["classes"] == ["keys", "phone", "bottle"]
+    assert [b["label"] for b in target["boxes"]] == ["keys", "phone", "keys", "bottle"]
+
+
+def test_engine_reports_unseen_classes_with_a_zero_best_score(tmp_path):
+    engine, _, _ = make_engine(tmp_path, rows=[[1, 1, 20, 20, 0.1, 0]])
+    engine.set_prompt(build_prompt(np.zeros((48, 64, 3), np.uint8), 64, 48,
+                                   [([1, 1, 10, 10], "keys"), ([20, 5, 10, 10], "phone")], "yoloe-26n-seg.pt"))
+    out = engine.detect(np.zeros((48, 64, 3), np.uint8), 64, 48, 0.25)
+    assert out["detections"] == [] and out["best"] == {"keys": 0.1, "phone": 0.0}
+    assert all(call.get("conf") == 0.05 for call in engine._model.calls)  # predicts at the floor
 
 
 def test_engine_verifies_then_encodes_the_visual_prompt_once(tmp_path):
@@ -194,6 +257,7 @@ def test_engine_verifies_then_encodes_the_visual_prompt_once(tmp_path):
     first = model.calls[0]
     assert first["predictor"] is FakeVP and first["refer_image"] is not None
     assert first["visual_prompts"]["bboxes"].tolist() == [[8.0, 8.0, 40.0, 40.0]]
+    assert first["visual_prompts"]["cls"].tolist() == [0]
     assert result["model"] == "yoloe-26s-seg.pt" and result["label"] == "keys"
 
     frame = np.zeros((48, 64, 3), dtype=np.uint8)

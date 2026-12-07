@@ -4,7 +4,12 @@
   loaded, after an exact size + SHA-256 check, with ``YOLO_OFFLINE=true`` /
   ``YOLO_AUTOINSTALL=false`` and the per-thread network-denial guard active.
 * Only visual prompting (``YOLOEVPSegPredictor``) is used, so no CLIP text encoder is needed.
-  The reference ROI is encoded once; later frames reuse the cached visual-prompt embedding.
+  The reference image carries one or more named boxes; each distinct class name becomes one
+  class id (case-insensitive, first appearance first). The prompt is encoded once and later
+  frames reuse the cached visual-prompt embeddings. The checkpoints have no built-in vocabulary,
+  so nothing is detected until classes are set.
+* Inference runs at the ``MIN_CONF`` floor so the best score per class is reported even when it
+  falls below the user threshold; only detections at or above the threshold are drawn.
 * ``VisionRunner`` runs inference on the newest ESP32-CAM frame only while Tab 1 is active.
   Stopping it releases the model (GPU memory) but keeps the prompt so it is re-encoded when
   Tab 1 becomes active again.
@@ -39,6 +44,8 @@ IMAGE_SIZE = 640
 DEFAULT_CONF = 0.25
 MIN_CONF, MAX_CONF = 0.05, 0.95
 MAX_LABEL = 40
+MAX_BOXES = 20
+MAX_CLASSES = 10
 FPS_WINDOW = 20
 JOIN_TIMEOUT = 5.0
 ULTRALYTICS_CONFIG_DIR = REPO_ROOT / ".local-runtime" / "prototype-ultralytics-config"
@@ -80,33 +87,87 @@ def roi_to_xyxy(roi_xywh: list[float], width: int, height: int) -> Box:
     return x1, y1, x2, y2
 
 
-def filter_rows(rows: list[list[float]], width: int, height: int, conf: float, label: str) -> list[dict[str, Any]]:
+def normalize_class_name(raw: object) -> str:
+    name = " ".join(str(raw or "").split())[:MAX_LABEL]
+    if not name:
+        raise ValueError("Every box needs a class name (e.g. bottle, phone, keys).")
+    return name
+
+
+def filter_rows(
+    rows: list[list[float]], width: int, height: int, conf: float, names: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Detections at or above ``conf`` with their class name, plus the best score per class.
+
+    The best score is reported even below the threshold so the UI can say "keys 0.18, below 0.25"
+    instead of silently showing nothing.
+    """
     detections: list[dict[str, Any]] = []
-    for left, top, right, bottom, score, cls_idx in rows:
-        if int(cls_idx) != 0 or not all(math.isfinite(v) for v in (left, top, right, bottom, score)):
+    best: dict[str, float] = {}
+    for left, top, right, bottom, score, cls_value in rows:
+        if not all(math.isfinite(v) for v in (left, top, right, bottom, score, cls_value)):
             continue
-        if score < conf:
+        cls_idx = int(cls_value)
+        if not 0 <= cls_idx < len(names):
             continue
         x1 = max(0.0, min(float(width), float(left)))
         y1 = max(0.0, min(float(height), float(top)))
         x2 = max(0.0, min(float(width), float(right)))
         y2 = max(0.0, min(float(height), float(bottom)))
-        if x2 > x1 and y2 > y1:
+        if not (x2 > x1 and y2 > y1):
+            continue
+        name = names[cls_idx]
+        best[name] = max(best.get(name, 0.0), round(float(score), 4))
+        if score >= conf:
             detections.append({
                 "x1": round(x1, 1), "y1": round(y1, 1), "x2": round(x2, 1), "y2": round(y2, 1),
-                "score": round(float(score), 4), "label": label,
+                "score": round(float(score), 4), "label": name, "class_id": cls_idx,
             })
     detections.sort(key=lambda item: item["score"], reverse=True)
-    return detections
+    return detections, best
 
 
 @dataclass(frozen=True)
 class PromptSpec:
+    """One reference image with one or more boxes, each naming the class it shows."""
+
     reference_bgr: np.ndarray
-    roi_xyxy: Box
+    boxes: tuple[Box, ...]
+    class_ids: tuple[int, ...]
+    class_names: tuple[str, ...]
     model: str
-    label: str
     ref_size: tuple[int, int]
+
+    @property
+    def label(self) -> str:
+        return ", ".join(self.class_names)
+
+
+def build_prompt(
+    reference_bgr: np.ndarray, width: int, height: int, entries: list[tuple[object, object]], model: str,
+) -> PromptSpec:
+    """Validate ``[(roi_xywh, class_name), ...]``; equal names (any case) share one class id."""
+    if not entries:
+        raise ValueError("Draw at least one box and name its class.")
+    if len(entries) > MAX_BOXES:
+        raise ValueError(f"Use at most {MAX_BOXES} boxes.")
+    ids_by_key: dict[str, int] = {}
+    names: list[str] = []
+    boxes: list[Box] = []
+    class_ids: list[int] = []
+    for roi, raw_name in entries:
+        if not isinstance(roi, (list, tuple)):
+            raise ValueError("Each box must be [x, y, w, h].")
+        name = normalize_class_name(raw_name)
+        key = name.casefold()
+        if key not in ids_by_key:
+            if len(names) >= MAX_CLASSES:
+                raise ValueError(f"Use at most {MAX_CLASSES} different classes.")
+            ids_by_key[key] = len(names)
+            names.append(name)
+        boxes.append(roi_to_xyxy(list(roi), width, height))
+        class_ids.append(ids_by_key[key])
+    return PromptSpec(reference_bgr, tuple(boxes), tuple(class_ids), tuple(names), model, (width, height))
 
 
 class Predictor(Protocol):
@@ -214,7 +275,10 @@ class YoloeEngine:
                     source=spec.reference_bgr,
                     refer_image=spec.reference_bgr,
                     predictor=self._vp_predictor,
-                    visual_prompts={"bboxes": np.array([spec.roi_xyxy], dtype=np.float32), "cls": np.array([0])},
+                    visual_prompts={
+                        "bboxes": np.array(spec.boxes, dtype=np.float32),
+                        "cls": np.array(spec.class_ids, dtype=np.int64),
+                    },
                     device=self._device, imgsz=IMAGE_SIZE, conf=MIN_CONF, verbose=False, save=False,
                 )
             if GUARD.attempt_count != before:
@@ -223,8 +287,8 @@ class YoloeEngine:
             self._model, self._encoded, self.spec = model, True, spec
             return {
                 "model": spec.model, "device": self._device, "label": spec.label,
-                "ref_size": list(spec.ref_size), "roi_xyxy": [round(v, 1) for v in spec.roi_xyxy],
-                "warmup_ms": self.last_warmup_ms,
+                "classes": list(spec.class_names), "boxes": len(spec.boxes),
+                "ref_size": list(spec.ref_size), "warmup_ms": self.last_warmup_ms,
             }
 
     def clear(self) -> None:
@@ -260,36 +324,45 @@ class YoloeEngine:
             before = GUARD.attempt_count
             t0 = time.perf_counter()
             with GUARD.deny():
+                # Always predict at the floor so weaker matches can be reported as a hint;
+                # the user threshold is applied in filter_rows.
                 result = self._model.predict(
                     source=frame_bgr, device=self._device, imgsz=IMAGE_SIZE,
-                    conf=max(MIN_CONF, min(conf, MAX_CONF)), verbose=False, save=False,
+                    conf=MIN_CONF, verbose=False, save=False,
                 )[0]
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if GUARD.attempt_count != before:
                 raise RuntimeError("YOLOE attempted network access during inference.")
             boxes = getattr(result, "boxes", None)
             rows = boxes.data.cpu().tolist() if boxes is not None else []
+            detections, best = filter_rows(rows, width, height, conf, self.spec.class_names)
             return {
                 "width": width, "height": height, "latency_ms": latency_ms,
-                "detections": filter_rows(rows, width, height, conf, self.spec.label),
+                "detections": detections,
+                "best": {name: best.get(name, 0.0) for name in self.spec.class_names},
             }
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
-            spec = self.spec
-            return {
-                "runtime": self.runtime_state,
-                "runtime_error": self.runtime_error,
-                "device": self._device,
-                "cuda_available": self.cuda_available,
-                "cpu_fallback": self._device == "cpu" and self.cuda_available is False,
-                "loaded": self._model is not None,
-                "target": None if spec is None else {
-                    "model": spec.model, "label": spec.label, "ref_size": list(spec.ref_size),
-                    "roi_xyxy": [round(v, 1) for v in spec.roi_xyxy],
-                },
-                "warmup_ms": self.last_warmup_ms,
-            }
+        # Lock-free snapshot: the engine lock is held for seconds while a prompt encodes, and the
+        # UI polls this several times a second.
+        spec, device = self.spec, self._device
+        return {
+            "runtime": self.runtime_state,
+            "runtime_error": self.runtime_error,
+            "device": device,
+            "cuda_available": self.cuda_available,
+            "cpu_fallback": device == "cpu" and self.cuda_available is False,
+            "loaded": self._model is not None,
+            "target": None if spec is None else {
+                "model": spec.model, "label": spec.label, "classes": list(spec.class_names),
+                "boxes": [
+                    {"xyxy": [round(v, 1) for v in box], "class_id": cid, "label": spec.class_names[cid]}
+                    for box, cid in zip(spec.boxes, spec.class_ids, strict=True)
+                ],
+                "ref_size": list(spec.ref_size),
+            },
+            "warmup_ms": self.last_warmup_ms,
+        }
 
 
 class FrameSource(Protocol):

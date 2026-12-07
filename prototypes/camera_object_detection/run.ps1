@@ -63,8 +63,12 @@ if ($Test) {
   & $python -m pytest (Join-Path $PSScriptRoot "tests") -q -p no:cacheprovider
   $pytestExit = $LASTEXITCODE
   Info "Running ruff..."
-  & $python -m ruff check $PSScriptRoot --no-cache
-  $ruffExit = $LASTEXITCODE
+  # Run from the repo root: ruff's first-/third-party import grouping depends on the working directory.
+  Push-Location $root
+  try {
+    & $python -m ruff check $PSScriptRoot --no-cache
+    $ruffExit = $LASTEXITCODE
+  } finally { Pop-Location }
   if ($pytestExit -ne 0 -or $ruffExit -ne 0) { exit 1 }
   exit 0
 }

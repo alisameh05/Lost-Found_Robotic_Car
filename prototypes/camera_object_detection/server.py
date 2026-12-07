@@ -459,7 +459,9 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
     def _set_target(self, body: dict[str, Any]) -> dict[str, Any]:
-        from vision_runner import PromptSpec, clamp_conf, decode_image, roi_to_xyxy
+        """Body: ``image_base64``, ``boxes: [{"roi": [x, y, w, h], "label": "<class>"}, ...]``, ``model``,
+        optional ``conf``. A single ``roi`` + ``label`` is accepted as one box."""
+        from vision_runner import build_prompt, clamp_conf, decode_image
 
         rt = self.runtime
         model = str(body.get("model") or rt.settings.model)
@@ -468,14 +470,20 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         status = rt.assets.get(model)
         if status is None or not status.ok:
             raise ValueError(f"{model} is not available: {status.error if status else 'unknown asset'}")
-        ref_bgr, width, height = decode_image(decode_data_url(str(body.get("image_base64") or "")))
-        roi = body.get("roi")
-        if not isinstance(roi, list):
-            raise ValueError("ROI must be [x, y, w, h].")
-        label = (str(body.get("label") or "target").strip() or "target")[:40]
-        if "conf" in body:
-            rt.runner.set_conf(clamp_conf(body.get("conf")))
-        spec = PromptSpec(ref_bgr, roi_to_xyxy(roi, width, height), model, label, (width, height))
+        try:
+            ref_bgr, width, height = decode_image(decode_data_url(str(body.get("image_base64") or "")))
+        except OSError as exc:  # PIL.UnidentifiedImageError and friends
+            raise ValueError("The reference must be a readable JPEG or PNG image.") from exc
+        raw_boxes = body.get("boxes")
+        if raw_boxes is None and "roi" in body:
+            raw_boxes = [{"roi": body.get("roi"), "label": body.get("label") or "target"}]
+        if not isinstance(raw_boxes, list) or not all(isinstance(b, dict) for b in raw_boxes):
+            raise ValueError("boxes must be a list of {roi: [x, y, w, h], label: class name}.")
+        entries = [(b.get("roi"), b.get("label")) for b in raw_boxes]
+        spec = build_prompt(ref_bgr, width, height, entries, model)
+        conf = clamp_conf(body["conf"]) if "conf" in body else None
+        if conf is not None:
+            rt.runner.set_conf(conf)
         try:
             return rt.runner.set_prompt(spec)
         except RuntimeError as exc:
