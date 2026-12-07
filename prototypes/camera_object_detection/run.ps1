@@ -1,35 +1,35 @@
 <#
 .SYNOPSIS
-  One-command launcher for the PROTOTYPE photo-search + gesture-driving server (unqualified Fixture).
+  Launcher for the two-tab offline hardware PROTOTYPE (unqualified Fixture).
 
 .DESCRIPTION
-  Checks the runtime, ports and camera, optionally stops the old prototype, starts the server in this
-  terminal, and opens the browser once the server is ready. Ctrl+C stops it (the server sends a final
-  STOP to the car).
+  Tab 1: ESP32-CAM (OV2640) LAN stream + local YOLOE visual-prompt detection.
+  Tab 2: laptop DirectShow webcam + local MediaPipe hand gesture signals 1-4 / 0 STOP.
+
+  Checks the shared .local-runtime venv and the pinned local model files (exact size + SHA-256),
+  then starts the server on 127.0.0.1 and opens the browser once it listens. Nothing is downloaded,
+  nothing is simulated and nothing is sent over BLE or Serial. Ctrl+C stops the active camera.
 
 .EXAMPLE
   .\prototypes\camera_object_detection\run.ps1 -CameraUrl http://192.168.1.152
-  Simulated car, real webcam, real ESP32-CAM.
 
 .EXAMPLE
-  .\prototypes\camera_object_detection\run.ps1 -CameraUrl http://192.168.1.152 -RealCar
-  Real car over HC-05 BLE (wheels off the ground for the first test).
+  .\prototypes\camera_object_detection\run.ps1 -DefaultTab gestures -WebcamPath "\\?\usb#vid_04f2&pid_b7b9..."
 
 .EXAMPLE
   .\prototypes\camera_object_detection\run.ps1 -Test
-  Run the automated tests only (no hardware).
+  Run the hardware-free unit tests and ruff, then exit.
 #>
 [CmdletBinding()]
 param(
   [string]$CameraUrl = "http://192.168.1.152",
-  [int]$Port = 8766,
-  [switch]$RealCar,            # drive the real car; default is a simulated car
-  [switch]$NoWebcam,           # matching only, no gesture input
-  [string]$BleAddress,         # HC-05 BLE address (default: find it by name)
-  [switch]$StopOldPrototype,   # stop an old prototype server on port 8765 (matched by command line)
-  [switch]$NoBrowser,          # do not open the browser
-  [switch]$Test,               # run the unit tests and exit
-  [switch]$DryRun              # show what would run, start nothing
+  [int]$Port = 8765,
+  [string]$WebcamPath,
+  [ValidateSet("vision", "gestures")]
+  [string]$DefaultTab = "vision",
+  [switch]$NoBrowser,  # do not open the browser
+  [switch]$Test,       # run the unit tests + ruff and exit
+  [switch]$DryRun      # validate the runtime/assets and print the command; start nothing
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,7 +38,10 @@ function Fail([string]$Message) { Write-Host "ERROR: $Message" -ForegroundColor 
 function Info([string]$Message) { Write-Host $Message -ForegroundColor Cyan }
 function Warn([string]$Message) { Write-Host "WARNING: $Message" -ForegroundColor Yellow }
 
-# --- locate the repo checkout and the shared runtime (a worktree has no .local-runtime of its own) ---
+$label = "PROTOTYPE - unqualified Fixture (no device or SM-2 qualification claimed)"
+Write-Host $label -ForegroundColor Yellow
+
+# --- locate the repo and the shared runtime (a git worktree has no .local-runtime of its own) ---
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $runtime = Join-Path $root ".local-runtime"
 if (-not (Test-Path $runtime)) {
@@ -51,91 +54,98 @@ if (-not (Test-Path $runtime)) {
 $python = Join-Path $runtime "venv\Scripts\python.exe"
 $assets = Join-Path $runtime "assets"
 $server = Join-Path $PSScriptRoot "server.py"
-if (-not (Test-Path $python)) { Fail "Python runtime not found at $python. Run the project's runtime setup first." }
+if (-not (Test-Path $python)) { Fail "Python runtime not found at $python. Run .\experiments\vision\setup.ps1 first." }
 if (-not (Test-Path $server)) { Fail "server.py not found next to this script." }
-foreach ($file in "yoloe-26s-seg.pt", "hand_landmarker.task") {
-  if (-not (Test-Path (Join-Path $assets $file))) { Fail "Missing model file $file in $assets" }
+
+# --- tests only (in-test fakes: no camera, webcam, GPU or model files needed) ---
+if ($Test) {
+  Info "Running prototype tests (hardware-free)..."
+  & $python -m pytest (Join-Path $PSScriptRoot "tests") -q -p no:cacheprovider
+  $pytestExit = $LASTEXITCODE
+  Info "Running ruff..."
+  # Run from the repo root: ruff's first-/third-party import grouping depends on the working directory.
+  Push-Location $root
+  try {
+    & $python -m ruff check $PSScriptRoot --no-cache
+    $ruffExit = $LASTEXITCODE
+  } finally { Pop-Location }
+  if ($pytestExit -ne 0 -or $ruffExit -ne 0) { exit 1 }
+  exit 0
+}
+
+# --- local models only: exact size + SHA-256 (mirrors experiments/vision/assets.json) ---
+$pinned = [ordered]@{
+  "yoloe-26s-seg.pt"     = @{ Bytes = 31072171; Sha = "48f24206bc8680d60cbbfa296b0140da849669b9515058b72f5a945142df0654"; Required = $true }
+  "yoloe-26n-seg.pt"     = @{ Bytes = 11710443; Sha = "1741c1f8da3cea47e2c01829c334a50dc0b9bbd05e685b90a3ce84fae32c8c1b"; Required = $false }
+  "hand_landmarker.task" = @{ Bytes = 7819105;  Sha = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"; Required = $true }
+  # YOLOE-26 text encoder + CLIP tokenizer vocabulary (class names); provisioned by hand, see README
+  "mobileclip2_b.ts"             = @{ Bytes = 253794476; Sha = "35d7f213e4d75f38514e4656ad3cb91158bd33e3805d8ac349f23b186f66982f"; Required = $false }
+  "bpe_simple_vocab_16e6.txt.gz" = @{ Bytes = 1356917;   Sha = "924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a"; Required = $false }
+}
+foreach ($name in $pinned.Keys) {
+  $pin = $pinned[$name]
+  $path = Join-Path $assets $name
+  $problem = $null
+  if (-not (Test-Path $path)) { $problem = "missing" }
+  elseif ((Get-Item $path).Length -ne $pin.Bytes) { $problem = "size $((Get-Item $path).Length) != $($pin.Bytes)" }
+  elseif ((Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant() -ne $pin.Sha) { $problem = "SHA-256 mismatch" }
+  if ($problem) {
+    if ($pin.Required) { Fail "Local model $name in $assets is invalid ($problem). Run .\experiments\vision\setup.ps1." }
+    if ($name -like "*.pt") { Warn "Optional model $name is unavailable ($problem); only the others are selectable." }
+    else { Warn "Optional $name is unavailable ($problem); detection by class name is off (teach by example still works). See README." }
+  } else {
+    Info "  $name OK (size + SHA-256)"
+  }
 }
 $env:LAF_YOLOE_ASSETS = $assets
+$env:YOLO_OFFLINE = "true"
+$env:YOLO_AUTOINSTALL = "false"
 
-# --- tests only ---
-if ($Test) {
-  Info "Running prototype tests..."
-  & $python -m pytest (Join-Path $PSScriptRoot "tests") -q -p no:cacheprovider
-  exit $LASTEXITCODE
-}
-
-# --- helpers ---
+# --- port and conflicting processes ---
 function Get-Listener([int]$P) { Get-NetTCPConnection -LocalPort $P -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 }
-function Get-Owner([int]$ProcessId) { Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue }
-
-# --- the old prototype (only ever stopped on request, and only if it really is that script) ---
-$old = Get-Listener 8765
-if ($old) {
-  $owner = Get-Owner $old.OwningProcess
-  $isOld = $owner -and ($owner.CommandLine -match "camera_object_detection[\\/]server\.py")
-  if ($StopOldPrototype -and $isOld -and -not $DryRun) {
-    Stop-Process -Id $old.OwningProcess -Force
-    Info "Stopped the old prototype on 8765 (pid $($old.OwningProcess))."
-    for ($i = 0; $i -lt 20 -and (Get-Listener 8765); $i++) { Start-Sleep -Milliseconds 250 }  # let the port free up
-  } elseif ($Port -eq 8765) {
-    Fail "Port 8765 is in use (pid $($old.OwningProcess)). Re-run with -StopOldPrototype or pick another -Port."
-  } else {
-    Warn "Something is listening on 8765 (pid $($old.OwningProcess)); using port $Port instead. Add -StopOldPrototype to stop an old prototype."
-  }
-}
-
-# --- the chosen port must be free ---
 $busy = Get-Listener $Port
 if ($busy) {
-  $owner = Get-Owner $busy.OwningProcess
-  Fail "Port $Port is already in use by pid $($busy.OwningProcess) ($($owner.Name)). Pick another -Port."
+  $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($busy.OwningProcess)" -ErrorAction SilentlyContinue
+  Fail "Port $Port is already in use by pid $($busy.OwningProcess) ($($owner.Name)). Stop it or pass -Port."
 }
+if (Get-Listener 8000) { Warn "Something listens on port 8000 (the real backend?). It may hold the webcam; stop it first." }
 
-# --- the real backend would fight for the webcam and the HC-05 ---
-if (Get-Listener 8000) {
-  if ($RealCar -or -not $NoWebcam) {
-    Warn "The real backend seems to be running on port 8000. It may hold the webcam and the HC-05; stop it first if the prototype cannot open them."
-  }
-}
-
-# --- is the ESP32-CAM reachable? (warn only; the server keeps retrying) ---
+# --- is the ESP32-CAM reachable? (warn only; Tab 1 keeps retrying) ---
 try {
   $uri = [uri]$CameraUrl
-  $streamPort = if ($uri.AbsolutePath.Trim("/")) { $uri.Port } elseif ($uri.IsDefaultPort) { 81 } else { $uri.Port }
-  $reach = Test-NetConnection -ComputerName $uri.Host -Port $streamPort -WarningAction SilentlyContinue -InformationLevel Quiet
-  if ($reach) { Info "Camera reachable at $($uri.Host):$streamPort" }
-  else { Warn "Cannot reach the camera at $($uri.Host):$streamPort. Check its IP, power and Wi-Fi; the page will show 'no stream' until it connects." }
+  if ($uri.Scheme -ne "http") { Fail "-CameraUrl must be a plain http:// LAN address." }
+  $streamPort = if ($uri.AbsolutePath.Trim("/") -and $uri.AbsolutePath.Trim("/") -ne "capture") { $uri.Port } elseif ($uri.IsDefaultPort) { 81 } else { $uri.Port }
+  if (-not $DryRun) {
+    $reach = Test-NetConnection -ComputerName $uri.Host -Port $streamPort -WarningAction SilentlyContinue -InformationLevel Quiet
+    if ($reach) { Info "ESP32-CAM reachable at $($uri.Host):$streamPort" }
+    else { Warn "Cannot reach the ESP32-CAM at $($uri.Host):$streamPort. Check its IP, power and Wi-Fi; Tab 1 will retry." }
+  }
 } catch {
   Fail "Invalid -CameraUrl '$CameraUrl'."
 }
 
 # --- build the command ---
-$serverArgs = @($server, "--camera-url", $CameraUrl, "--port", "$Port")
-if (-not $RealCar) { $serverArgs += "--sim-car" }
-if ($NoWebcam) { $serverArgs += "--no-webcam" }
-if ($BleAddress) { $serverArgs += @("--ble-address", $BleAddress) }
+$serverArgs = @($server, "--camera-url", $CameraUrl, "--port", "$Port", "--default-tab", $DefaultTab, "--assets-dir", $assets)
+if ($WebcamPath) { $serverArgs += @("--webcam-path", $WebcamPath) }
 
-$mode = if ($RealCar) { "REAL car (HC-05 BLE)" } else { "SIMULATED car" }
 Write-Host ""
-Info "PROTOTYPE - unqualified Fixture"
-Info "Car: $mode | Gestures: $(if ($NoWebcam) { 'off' } else { 'on' }) | Camera: $CameraUrl"
-Info "Page: http://127.0.0.1:$Port   (Ctrl+C to stop; the server sends a final STOP to the car)"
-if ($RealCar) { Warn "Real car selected: keep the wheels off the ground for the first test." }
+Info "Tab 1: ESP32-CAM $CameraUrl + local YOLOE | Tab 2: webcam $(if ($WebcamPath) { $WebcamPath } else { 'auto (integrated)' }) + local gestures"
+Info "Default tab: $DefaultTab | Page: http://127.0.0.1:$Port   (Ctrl+C to stop)"
 Write-Host ""
 
 if ($DryRun) {
   Info "Dry run, would run:"
-  Write-Host "  `"$python`" $($serverArgs -join ' ')"
+  $quoted = foreach ($arg in $serverArgs) { if ($arg -match '\s') { '"' + $arg + '"' } else { $arg } }
+  Write-Host ('  "' + $python + '" ' + ($quoted -join ' '))
   exit 0
 }
 
-# --- open the browser once the server is listening (models take ~20-30 s to import) ---
+# --- open the browser once the server listens (torch/Ultralytics import in the background) ---
 $opener = $null
 if (-not $NoBrowser) {
   $opener = Start-Job -ArgumentList $Port -ScriptBlock {
     param($P)
-    $deadline = (Get-Date).AddSeconds(180)
+    $deadline = (Get-Date).AddSeconds(120)
     while ((Get-Date) -lt $deadline) {
       if (Get-NetTCPConnection -LocalPort $P -State Listen -ErrorAction SilentlyContinue) {
         Start-Process "http://127.0.0.1:$P"

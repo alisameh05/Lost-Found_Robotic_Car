@@ -1,19 +1,24 @@
-"""PROTOTYPE (unqualified Fixture): background reader for the ESP32-CAM MJPEG stream.
+"""PROTOTYPE (unqualified Fixture): single-consumer reader for the ESP32-CAM (OV2640) MJPEG stream.
 
-The ``esp32_cam_serial_terminal`` firmware serves ``multipart/x-mixed-replace`` on port 81 and
-allows few concurrent stream clients, so the server is the only stream consumer and re-serves
-frames to the browser itself.
+The ESP32-CAM serves ``multipart/x-mixed-replace`` on ``:81/stream`` and allows very few stream
+clients, so this server is the only consumer: it keeps only the newest JPEG (no backlog, no lag)
+and re-serves it to the browser. Parts with ``Content-Length`` and parts that must be found by
+scanning for the next boundary are both supported; chunked transfer encoding is decoded by
+``http.client``. The reader runs only while Tab 1 is active and can be stopped and restarted.
 """
 
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 import time
 import urllib.request
 from collections import deque
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any
 
 from lan import stream_url_for
 
@@ -24,9 +29,13 @@ EOI = b"\xff\xd9"
 MAX_JPEG_BYTES = 512 * 1024
 MAX_HEADER_BYTES = 2048
 READ_CHUNK = 64 * 1024
+CONNECT_TIMEOUT = 2.5  # LAN only; also bounds how long a stop waits on a pending connect
+READ_TIMEOUT = 10.0  # weak ESP32 Wi-Fi delivers bursts with multi-second gaps; stop() aborts reads anyway
 RECONNECT_MIN = 0.5
 RECONNECT_MAX = 5.0
+FRESH_SECONDS = 2.0
 FPS_WINDOW = 20
+JOIN_TIMEOUT = 3.0
 
 
 def parse_boundary(content_type: str) -> bytes:
@@ -34,7 +43,11 @@ def parse_boundary(content_type: str) -> bytes:
     for part in content_type.split(";")[1:]:
         key, _, value = part.strip().partition("=")
         if key.lower() == "boundary" and value:
-            return value.strip().strip('"').lstrip("-").encode("ascii", "ignore")
+            boundary = value.strip().strip('"')
+            while boundary.startswith("--"):
+                boundary = boundary[2:]
+            if boundary:
+                return boundary.encode("ascii", "ignore")
     raise ValueError("Stream response has no multipart boundary.")
 
 
@@ -53,8 +66,7 @@ class MjpegParser:
         while True:
             start = self._buf.find(self._marker)
             if start < 0:
-                # Keep only a tail that could hold the beginning of a marker.
-                keep = len(self._marker) - 1
+                keep = len(self._marker) - 1  # a tail that could begin a marker
                 if len(self._buf) > keep:
                     del self._buf[:-keep]
                 break
@@ -72,7 +84,7 @@ class MjpegParser:
                 nxt = self._buf.find(b"\r\n" + self._marker, body_start)
                 if nxt < 0:
                     if len(self._buf) - body_start > self._max_jpeg:
-                        del self._buf[: body_start]
+                        del self._buf[:body_start]
                         self.dropped += 1
                         continue
                     del self._buf[:start]
@@ -114,28 +126,52 @@ class StreamFrame:
     at: float
 
 
-class CameraStream:
-    """Keeps only the newest JPEG from the camera stream and reconnects with backoff."""
+def _abort_response(response: Any) -> None:
+    """Unblock a pending read from another thread and drop the camera connection."""
+    raw = getattr(getattr(response, "fp", None), "raw", None)  # http.client -> SocketIO
+    sock = getattr(raw, "_sock", None)
+    if isinstance(sock, socket.socket):
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+    close = getattr(response, "close", None)
+    if callable(close):
+        with suppress(Exception):  # best effort
+            close()
 
-    def __init__(self, url: str | None, *, clock: Callable[[], float] = time.monotonic) -> None:
+
+class CameraStream:
+    """Keeps only the newest JPEG from the ESP32-CAM stream; reconnects with bounded backoff."""
+
+    def __init__(
+        self,
+        url: str | None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        opener: Callable[..., Any] = urllib.request.urlopen,
+    ) -> None:
         self._clock = clock
+        self._open = opener
         self._lock = threading.Lock()
         self._frame: StreamFrame | None = None
         self._seq = 0
         self._arrivals: deque[float] = deque(maxlen=FPS_WINDOW)
         self._connected = False
         self._error: str | None = None
-        self._url: str | None = None
+        self._url: str | None = stream_url_for(url) if url else None
         self._generation = 0
         self._stop = threading.Event()
+        self._stop.set()
         self._thread: threading.Thread | None = None
-        self._response: object | None = None
-        if url:
-            self._url = stream_url_for(url)
+        self._response: Any = None
+        self.connections = 0
 
     @property
     def url(self) -> str | None:
         return self._url
+
+    @property
+    def running(self) -> bool:
+        return not self._stop.is_set()
 
     def configure(self, raw_url: str) -> str:
         """Validate and switch to a new camera URL; drops the current connection."""
@@ -147,37 +183,45 @@ class CameraStream:
             self._arrivals.clear()
             self._error = None
             response = self._response
-        self._abort(response)
+        if response is not None:
+            _abort_response(response)
         return url
 
     def start(self) -> None:
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="esp32-mjpeg", daemon=True)
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
+                return
+            previous = self._thread
+        if previous is not None:
+            previous.join(timeout=JOIN_TIMEOUT)
+        stop = threading.Event()
+        with self._lock:
+            self._stop = stop
+            self._thread = threading.Thread(target=self._run, args=(stop,), name="esp32-mjpeg", daemon=True)
             self._thread.start()
 
-    def close(self) -> None:
-        self._stop.set()
+    def stop(self) -> None:
+        """Stop reading and close the HTTP connection (frees the ESP32-CAM stream slot)."""
         with self._lock:
+            self._stop.set()
             response = self._response
-        self._abort(response)
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
+            thread = self._thread
+        if response is not None:
+            _abort_response(response)
+        if thread is not None:
+            thread.join(timeout=JOIN_TIMEOUT)
+        with self._lock:
+            self._connected = False
+            self._frame = None
+            self._arrivals.clear()
 
-    @staticmethod
-    def _abort(response: object | None) -> None:
-        close = getattr(response, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:  # noqa: BLE001 - best effort to unblock a pending read
-                pass
+    close = stop
 
     def latest(self) -> StreamFrame | None:
         with self._lock:
             return self._frame
 
-    def is_fresh(self, max_age: float = 2.0) -> bool:
-        """True when a frame arrived within ``max_age`` seconds."""
+    def is_fresh(self, max_age: float = FRESH_SECONDS) -> bool:
         with self._lock:
             frame = self._frame
             return frame is not None and 0 <= self._clock() - frame.at < max_age
@@ -187,16 +231,16 @@ class CameraStream:
             frame = self._frame
             arrivals = list(self._arrivals)
             now = self._clock()
+            fresh = frame is not None and now - frame.at < FRESH_SECONDS
             fps = 0.0
-            if len(arrivals) >= 2 and arrivals[-1] > arrivals[0]:
+            if fresh and len(arrivals) >= 2 and arrivals[-1] > arrivals[0]:
                 fps = (len(arrivals) - 1) / (arrivals[-1] - arrivals[0])
-            age = round(now - frame.at, 2) if frame else None
-            fresh = frame is not None and now - frame.at < 2.0
             return {
                 "url": self._url,
+                "running": not self._stop.is_set(),
                 "connected": self._connected and fresh,
-                "fps": round(fps, 1) if fresh else 0.0,
-                "frame_age_s": age,
+                "fps": round(fps, 1),
+                "frame_age_s": round(now - frame.at, 2) if frame else None,
                 "frames": self._seq,
                 "error": self._error,
             }
@@ -208,45 +252,56 @@ class CameraStream:
             self._frame = StreamFrame(jpeg, self._seq, now)
             self._arrivals.append(now)
 
-    def _run(self) -> None:
+    def _run(self, stop: threading.Event) -> None:
         backoff = RECONNECT_MIN
-        while not self._stop.is_set():
+        while not stop.is_set():
             with self._lock:
                 url, generation = self._url, self._generation
             if not url:
-                self._stop.wait(0.25)
+                stop.wait(0.25)
                 continue
             try:
-                self._read_stream(url, generation)
+                self._read_stream(url, generation, stop)
                 backoff = RECONNECT_MIN
             except Exception as exc:  # noqa: BLE001 - any network error means reconnect
+                if stop.is_set():
+                    break
                 with self._lock:
                     self._connected = False
                     self._error = f"{type(exc).__name__}: {exc}"
-                LOGGER.warning("ESP32 stream unavailable (%s); retrying in %.1fs", exc, backoff)
-                self._stop.wait(backoff)
+                LOGGER.warning("ESP32-CAM stream unavailable (%s); retrying in %.1fs", exc, backoff)
+                stop.wait(backoff)
                 backoff = min(RECONNECT_MAX, backoff * 2)
 
-    def _read_stream(self, url: str, generation: int) -> None:
+    def _read_stream(self, url: str, generation: int, stop: threading.Event) -> None:
         request = urllib.request.Request(url, headers={"Accept": "multipart/x-mixed-replace"})
-        with urllib.request.urlopen(request, timeout=5.0) as response:  # noqa: S310 - LAN-validated
+        response = self._open(request, timeout=CONNECT_TIMEOUT)
+        try:
+            with self._lock:
+                if stop.is_set() or generation != self._generation:
+                    return
+                self._response = response
+            self.connections += 1
+            sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            if isinstance(sock, socket.socket):
+                sock.settimeout(READ_TIMEOUT)
             boundary = parse_boundary(response.headers.get("Content-Type", ""))
             parser = MjpegParser(boundary)
             with self._lock:
-                self._response = response
                 self._connected = True
                 self._error = None
-            try:
-                while not self._stop.is_set():
-                    with self._lock:
-                        if generation != self._generation:
-                            return
-                    chunk = response.read1(READ_CHUNK)
-                    if not chunk:
-                        raise ConnectionError("Camera closed the stream.")
-                    for jpeg in parser.feed(chunk):
-                        self._publish(jpeg)
-            finally:
+            while not stop.is_set():
                 with self._lock:
+                    if generation != self._generation:
+                        return
+                chunk = response.read1(READ_CHUNK)
+                if not chunk:
+                    raise ConnectionError("Camera closed the stream.")
+                for jpeg in parser.feed(chunk):
+                    self._publish(jpeg)
+        finally:
+            with self._lock:
+                if self._response is response:
                     self._response = None
-                    self._connected = False
+                self._connected = False
+            _abort_response(response)

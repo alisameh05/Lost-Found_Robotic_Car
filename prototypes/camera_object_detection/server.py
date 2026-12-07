@@ -1,24 +1,28 @@
-"""PROTOTYPE (unqualified Fixture): photo matching + gesture driving server.
+"""PROTOTYPE — unqualified Fixture: two-tab local server on real hardware, strictly offline.
 
-One local server that:
-  1. matches a reference photo (YOLOE visual prompt) against the ESP32-CAM MJPEG stream,
-  2. drives the car from laptop-webcam finger gestures (MediaPipe) over HC-05 BLE ASCII F/B/L/R/S,
-  3. stops the car on a match and waits for a human Confirm or Reject.
+Tab 1 ("vision"):  ESP32-CAM (OV2640) over LAN HTTP (``:81/stream`` + ``/capture``) with local
+                   YOLOE detection of named classes (``yoloe-26s-seg.pt`` default, ``yoloe-26n-seg.pt``):
+                   a default class list by name via the local text encoder, or named example boxes.
+Tab 2 ("gestures"): laptop DirectShow webcam + local MediaPipe Hand Landmarker emitting direct
+                   stabilized signals 1/2/3/4 and 0/STOP to this UI only (no BLE / Serial output).
 
-This is not qualified: it makes no SM-2 or device-qualification claim, and it must not run at
-the same time as the real backend (both would open the same webcam and Bluetooth device).
+Only the active tab's camera and inference loop run (``POST /api/tab``). There is no simulated
+camera, car or gesture input. Nothing here claims device or SM-2 qualification, and it must not
+run at the same time as the real backend (both would open the same webcam).
 
-Run with:
-    .\\.local-runtime\\venv\\Scripts\\python.exe prototypes\\camera_object_detection\\server.py --sim-car
+Run with ``prototypes\\camera_object_detection\\run.ps1`` or:
+    .\\.local-runtime\\venv\\Scripts\\python.exe prototypes\\camera_object_detection\\server.py
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import json
-import math
+import logging
 import os
+import signal
 import socket
 import sys
 import threading
@@ -26,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,374 +38,223 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-import torch
-from PIL import Image
-from ultralytics.models.yolo.model import YOLOE
-from ultralytics.models.yolo.yoloe.predict import YOLOEVPSegPredictor
-
-os.environ["YOLO_OFFLINE"] = "true"
-os.environ["YOLO_AUTOINSTALL"] = "false"
-
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 for _path in (str(HERE), str(REPO_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from camera_stream import CameraStream  # noqa: E402
-from gesture_drive import GestureDriver, SimulatedLink  # noqa: E402
-from lan import validate_lan_http_url  # noqa: E402
-from target_search import DetectionRunner, SearchController  # noqa: E402
+from local_assets import (  # noqa: E402
+    DEFAULT_MODEL,
+    HAND_LANDMARKER,
+    TEXT_ASSETS,
+    YOLOE_MODELS,
+    AssetStatus,
+    check_assets,
+    default_assets_dir,
+    enforce_offline_env,
+)
 
-ASSETS_DIR = Path(os.environ.get("LAF_YOLOE_ASSETS") or (REPO_ROOT / ".local-runtime" / "assets"))
-ALLOWED_MODELS = ("yoloe-26s-seg.pt", "yoloe-26n-seg.pt")
-DEFAULT_CAMERA_BASE = "http://192.168.1.152"
+enforce_offline_env()  # before anything can import ultralytics
+
+from camera_stream import CameraStream  # noqa: E402
+from lan import capture_url_for  # noqa: E402
+
+LOGGER = logging.getLogger("prototype")
+
+PROTOTYPE_LABEL = "PROTOTYPE — unqualified Fixture (no device or SM-2 qualification claimed)"
+DEFAULT_CAMERA_URL = "http://192.168.1.152"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+TABS = ("vision", "gestures")
 MAX_JSON_BYTES = 12 * 1024 * 1024
-PROTOTYPE_LABEL = "PROTOTYPE — unqualified Fixture (no device or SM-2 qualification claimed)"
-
-_validate_lan_http_url = validate_lan_http_url
-
-def _decode_image_bytes(raw: bytes) -> tuple[np.ndarray, int, int]:
-    """Decode JPEG/PNG bytes into a BGR numpy array plus (width, height)."""
-    with Image.open(BytesIO(raw)) as img:
-        rgb = img.convert("RGB")
-        width, height = rgb.size
-        bgr = np.array(rgb)[:, :, ::-1].copy()
-    return bgr, width, height
-
-
-def _decode_base64_image(data_url: str) -> tuple[np.ndarray, int, int]:
-    payload = data_url.split(",", 1)[1] if "," in data_url else data_url
-    raw = base64.b64decode(payload)
-    return _decode_image_bytes(raw)
-
-
-def _fetch_esp32_capture(base_url: str) -> bytes:
-    safe_base = _validate_lan_http_url(base_url)
-    capture_url = f"{safe_base}/capture"
-    req = urllib.request.Request(capture_url, method="GET")
-    with urllib.request.urlopen(req, timeout=3.0) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Camera /capture returned HTTP {resp.status}")
-        return bytes(resp.read())
-
-
-class PrototypeYoloeEngine:
-    """Thread-safe in-memory YOLOE visual-prompt engine (no disk persistence)."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
-        self.available_models = [
-            name for name in ALLOWED_MODELS if (ASSETS_DIR / name).is_file()
-        ]
-        self.model_name: str | None = None
-        self._model: Any = None
-        self._ref_bgr: np.ndarray | None = None
-        self._roi_xyxy: tuple[float, float, float, float] | None = None
-        self._encoded = False
-        self.prompt_label = "target"
-        self.prompt_set = False
-
-    def status(self) -> dict[str, Any]:
-        with self._lock:
-            return {
-                "device": self.device,
-                "cuda_available": torch.cuda.is_available(),
-                "assets_dir": str(ASSETS_DIR),
-                "available_models": self.available_models,
-                "active_model": self.model_name or (self.available_models[0] if self.available_models else None),
-                "prompt_set": self.prompt_set,
-                "prompt_label": self.prompt_label,
-                "prompt_roi": list(self._roi_xyxy) if self._roi_xyxy else None,
-                "default_camera_base": DEFAULT_CAMERA_BASE,
-            }
-
-    def clear_prompt(self) -> None:
-        with self._lock:
-            self._model = None
-            self.model_name = None
-            self._ref_bgr = None
-            self._roi_xyxy = None
-            self._encoded = False
-            self.prompt_set = False
-
-    def set_prompt(
-        self,
-        *,
-        image_data_url: str,
-        roi_xywh: list[float],
-        model_name: str,
-        label: str,
-    ) -> dict[str, Any]:
-        if model_name not in self.available_models:
-            raise ValueError(f"Model '{model_name}' not found in {ASSETS_DIR}")
-        if len(roi_xywh) != 4:
-            raise ValueError("ROI must be [x, y, w, h].")
-        x, y, w, h = (float(v) for v in roi_xywh)
-        if not (w > 2 and h > 2 and all(math.isfinite(v) for v in (x, y, w, h))):
-            raise ValueError("Draw a valid box (width and height > 2 px) on the reference image.")
-
-        ref_bgr, img_w, img_h = _decode_base64_image(image_data_url)
-        x1 = max(0.0, min(float(img_w - 1), x))
-        y1 = max(0.0, min(float(img_h - 1), y))
-        x2 = max(x1 + 2.0, min(float(img_w), x + w))
-        y2 = max(y1 + 2.0, min(float(img_h), y + h))
-        roi_xyxy = (x1, y1, x2, y2)
-
-        with self._lock:
-            checkpoint = ASSETS_DIR / model_name
-            model = YOLOE(str(checkpoint)).to(self.device)
-            t0 = time.perf_counter()
-            model.predict(
-                source=ref_bgr,
-                refer_image=ref_bgr,
-                predictor=YOLOEVPSegPredictor,
-                visual_prompts={
-                    "bboxes": np.array([roi_xyxy], dtype=np.float32),
-                    "cls": np.array([0]),
-                },
-                device=self.device,
-                imgsz=640,
-                conf=0.05,
-                verbose=False,
-                save=False,
-            )
-            warmup_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-
-            self._model = model
-            self.model_name = model_name
-            self._ref_bgr = ref_bgr
-            self._roi_xyxy = roi_xyxy
-            self._encoded = True
-            self.prompt_label = (label or "target").strip()[:40] or "target"
-            self.prompt_set = True
-
-            return {
-                "ok": True,
-                "model": model_name,
-                "device": self.device,
-                "label": self.prompt_label,
-                "ref_size": [img_w, img_h],
-                "roi_xyxy": list(roi_xyxy),
-                "warmup_ms": warmup_ms,
-            }
-
-    def detect(self, *, frame_bgr: np.ndarray, width: int, height: int, conf: float) -> dict[str, Any]:
-        conf_clamped = max(0.05, min(0.95, float(conf)))
-        with self._lock:
-            if not self.prompt_set or self._model is None:
-                raise RuntimeError("No target prompt set. Capture/upload a reference and draw an ROI box first.")
-
-            t0 = time.perf_counter()
-            if not self._encoded and self._ref_bgr is not None and self._roi_xyxy is not None:
-                res = self._model.predict(
-                    source=frame_bgr,
-                    refer_image=self._ref_bgr,
-                    predictor=YOLOEVPSegPredictor,
-                    visual_prompts={
-                        "bboxes": np.array([self._roi_xyxy], dtype=np.float32),
-                        "cls": np.array([0]),
-                    },
-                    device=self.device,
-                    imgsz=640,
-                    conf=conf_clamped,
-                    verbose=False,
-                    save=False,
-                )[0]
-                self._encoded = True
-            else:
-                res = self._model.predict(
-                    source=frame_bgr,
-                    device=self.device,
-                    imgsz=640,
-                    conf=conf_clamped,
-                    verbose=False,
-                    save=False,
-                )[0]
-            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-
-            rows = res.boxes.data.cpu().tolist() if res.boxes is not None else []
-            detections: list[dict[str, Any]] = []
-            for left, top, right, bottom, score, cls_idx in rows:
-                if cls_idx != 0 or not all(math.isfinite(v) for v in (left, top, right, bottom, score)):
-                    continue
-                if score < conf_clamped:
-                    continue
-                x1 = max(0.0, min(float(width), float(left)))
-                y1 = max(0.0, min(float(height), float(top)))
-                x2 = max(0.0, min(float(width), float(right)))
-                y2 = max(0.0, min(float(height), float(bottom)))
-                if x2 > x1 and y2 > y1:
-                    detections.append({
-                        "x1": round(x1, 1),
-                        "y1": round(y1, 1),
-                        "x2": round(x2, 1),
-                        "y2": round(y2, 1),
-                        "score": round(float(score), 4),
-                        "label": self.prompt_label,
-                    })
-            detections.sort(key=lambda item: item["score"], reverse=True)
-            return {
-                "width": width,
-                "height": height,
-                "latency_ms": latency_ms,
-                "device": self.device,
-                "model": self.model_name,
-                "label": self.prompt_label,
-                "detections": detections,
-            }
+MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+CAPTURE_TIMEOUT = 4.0
+SNAPSHOT_MAX_AGE = 5.0  # a weak ESP32-CAM link can deliver well under 1 fps
+STREAM_BOUNDARY = "frame"
+STREAM_KEEPALIVE_SECONDS = 1.0
+SSE_KEEPALIVE_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
 class Settings:
     camera_url: str
-    ble_address: str | None
-    ble_name: str
-    webcam_path: str | None
-    sim_car: bool
-    use_webcam: bool
-    model: str
-    match_conf: float
-    consecutive: int
     port: int
+    webcam_path: str | None
+    default_tab: str
+    assets_dir: Path
+    model: str
+
+
+def fetch_capture(base_url: str, *, opener: Callable[..., Any] = urllib.request.urlopen) -> bytes:
+    """Fetch one JPEG from the ESP32-CAM ``/capture`` endpoint (LAN-validated)."""
+    url = capture_url_for(base_url)
+    with opener(urllib.request.Request(url, method="GET"), timeout=CAPTURE_TIMEOUT) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"Camera /capture returned HTTP {resp.status}")
+        data = bytes(resp.read(MAX_CAPTURE_BYTES + 1))
+    if len(data) > MAX_CAPTURE_BYTES or not data.startswith(b"\xff\xd8"):
+        raise RuntimeError("Camera /capture did not return a JPEG image.")
+    return data
+
+
+def decode_data_url(data_url: str) -> bytes:
+    payload = data_url.split(",", 1)[1] if data_url.startswith("data:") and "," in data_url else data_url
+    try:
+        return base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Reference image must be a base64 JPEG/PNG data URL.") from exc
 
 
 class Runtime:
-    """Owns the long-lived pieces: camera stream, search, detection, gestures and car link."""
+    """Owns the hardware pieces and guarantees only the active tab's camera + inference run."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        camera: Any,
+        engine: Any,
+        runner: Any,
+        gestures: Any,
+        assets: dict[str, AssetStatus],
+        capture: Callable[[str], bytes] = fetch_capture,
+        webcam_info: Callable[[], dict[str, Any]] | None = None,
+    ) -> None:
         self.settings = settings
+        self.camera, self.engine, self.runner, self.gestures = camera, engine, runner, gestures
+        self.assets = assets
+        self._capture = capture
+        self._webcam_info = webcam_info
         self.stopping = threading.Event()
-        self.camera = CameraStream(settings.camera_url)
-        self.driver: GestureDriver | None = None
-        self.controller = SearchController(
-            match_conf=settings.match_conf,
-            consecutive=settings.consecutive,
-            on_halt=lambda cause: self.driver.halt(cause) if self.driver else None,
-        )
-        if settings.sim_car:
-            self.link: Any = SimulatedLink()
+        self._tab_lock = threading.Lock()
+        self.active_tab: str | None = None
+        self.switching = False
+        self.last_switch: dict[str, Any] | None = None
+
+    # --- tab lifecycle ---------------------------------------------------------------------
+
+    def _stop_tab(self, tab: str | None) -> None:
+        if tab == "vision":
+            self.runner.stop()  # also frees the YOLOE model / GPU memory
+            self.camera.stop()  # closes the ESP32-CAM :81/stream connection
+        elif tab == "gestures":
+            self.gestures.stop()  # joins DirectShow threads (>= 1.5 s), emits a final STOP
+
+    def _start_tab(self, tab: str) -> None:
+        if tab == "vision":
+            self.camera.start()
+            self.runner.start()
         else:
-            from backend.app.ble_terminal_link import BleTerminalCommandLink, ble_terminal_opener
+            self.gestures.start()
 
-            self.link = BleTerminalCommandLink(ble_terminal_opener(settings.ble_address, settings.ble_name))
-        open_camera = open_recognizer = encode = None
-        if settings.use_webcam:
-            from backend.app import webcam
+    def activate(self, tab: str) -> dict[str, Any]:
+        if tab not in TABS:
+            raise ValueError(f"tab must be one of {', '.join(TABS)}")
+        with self._tab_lock:
+            if self.stopping.is_set():
+                raise RuntimeError("Server is shutting down.")
+            previous = self.active_tab
+            if previous == tab:
+                return {"active_tab": tab, "changed": False, "stopped": None, "stop_ms": 0.0}
+            self.switching = True
+            try:
+                t0 = time.perf_counter()
+                self._stop_tab(previous)
+                stop_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                self.active_tab = None
+                self._start_tab(tab)
+                self.active_tab = tab
+            finally:
+                self.switching = False
+            self.last_switch = {"from": previous, "to": tab, "stop_ms": stop_ms, "at": time.time()}
+            LOGGER.info("Active tab: %s (stopped %s in %.0f ms)", tab, previous or "nothing", stop_ms)
+            return {"active_tab": tab, "changed": True, "stopped": previous, "stop_ms": stop_ms}
 
-            webcam.warmup_native_imports()
-            open_camera = lambda: webcam.open_windows_camera(  # noqa: E731
-                webcam.resolve_default_windows_camera(settings.webcam_path),
-            )
-            open_recognizer = lambda: webcam.open_hand_landmarker(ASSETS_DIR)  # noqa: E731
-            encode = webcam.encode_preview
-        self.driver = GestureDriver(
-            self.link, self.drive_allowed,
-            open_camera=open_camera, open_recognizer=open_recognizer, encode=encode,
-        )
-        self.runner = DetectionRunner(ENGINE, self.camera, self.controller, _decode_image_bytes)
-        self._proximity: tuple[float, int | None] | None = None
+    def shutdown(self) -> None:
+        with self._tab_lock:
+            self.stopping.set()
+            previous, self.active_tab = self.active_tab, None
+            self._stop_tab(previous)
 
-    def drive_blocked_reason(self) -> str | None:
-        """Why gestures cannot drive right now, or None. A search needs a live robot camera."""
-        if not self.controller.driving_allowed():
-            return None  # not searching: not a fault, nothing to report
-        if not self.camera.is_fresh():
-            return "Robot camera stream is stale: driving is blocked until frames resume."
-        return None
+    def require_vision(self) -> None:
+        if self.active_tab != "vision":
+            raise PermissionError("Switch to Tab 1 (ESP32-CAM + YOLOE) first.")
 
-    def drive_allowed(self) -> bool:
-        return self.controller.driving_allowed() and self.camera.is_fresh()
+    # --- vision ----------------------------------------------------------------------------
 
-    def start(self) -> None:
-        self.link.start()
-        self.camera.start()
-        self.runner.start()
-        assert self.driver is not None
-        self.driver.start()
+    def snapshot(self) -> tuple[bytes, str]:
+        """A live ESP32-CAM frame: the newest stream frame, else a fresh ``/capture``."""
+        self.require_vision()
+        frame = self.camera.latest()
+        if frame is not None and self.camera.is_fresh(SNAPSHOT_MAX_AGE):
+            return frame.jpeg, "stream"
+        try:
+            return self._capture(self.settings.camera_url if self.camera.url is None else self.camera.url), "capture"
+        except (ValueError, RuntimeError, OSError):
+            # Many ESP32-CAM builds serve /capture poorly while streaming; any stream frame beats none.
+            frame = self.camera.latest()
+            if frame is None:
+                raise
+            return frame.jpeg, "stream"
 
-    def close(self) -> None:
-        self.stopping.set()
-        if self.driver is not None:
-            self.driver.close()  # revokes motion
-        self.runner.close()
-        self.camera.close()
-        self.link.close()  # the link writes a final STOP on exit
-
-    def _proximity_state(self) -> dict[str, Any] | None:
-        take = getattr(self.link, "take_proximity", None)
-        if callable(take):
-            for sample in take():
-                if sample is not None:
-                    self._proximity = (time.monotonic(), sample.distance_mm)
-        if self._proximity is None:
-            return None
-        at, mm = self._proximity
-        return {"distance_mm": mm, "age_s": round(time.monotonic() - at, 1)}
+    @property
+    def text_ready(self) -> bool:
+        """The local text encoder + tokenizer vocabulary passed size + SHA-256 checks."""
+        return all(self.assets.get(name) is not None and self.assets[name].ok for name in TEXT_ASSETS)
 
     def state(self) -> dict[str, Any]:
-        assert self.driver is not None
-        link = self.link
-        car: dict[str, Any] = {
-            "mode": "simulated" if self.settings.sim_car else "ble_terminal",
-            "ready": bool(link.probe()),
-            "cause": link.cause,
-            "output": link.output,
-            "proximity": self._proximity_state(),
-        }
-        log = getattr(link, "log", None)
-        if log is not None:
-            car["log"] = [{"t": round(t, 2), "cmd": c} for t, c in list(log)[-12:]]
+        webcam: dict[str, Any] = {"path": self.settings.webcam_path}
+        if self._webcam_info is not None:
+            webcam = self._webcam_info()
         return {
             "prototype": PROTOTYPE_LABEL,
-            "drive_blocked": self.drive_blocked_reason(),
-            "search": self.controller.snapshot(),
-            "gesture": self.driver.status(),
-            "car": car,
-            "camera": self.camera.status(),
-            "detection": self.runner.status(),
-            "engine": ENGINE.status(),
+            "active_tab": self.active_tab,
+            "switching": self.switching,
+            "last_switch": self.last_switch,
+            "assets": {name: status.as_dict() for name, status in self.assets.items()},
+            "models": [m for m in YOLOE_MODELS if self.assets.get(m) and self.assets[m].ok],
+            "default_model": self.settings.model,
+            "text_ready": self.text_ready,
+            "default_classes": list(_default_classes()),
+            "offline": {"YOLO_OFFLINE": os.environ.get("YOLO_OFFLINE"),
+                        "YOLO_AUTOINSTALL": os.environ.get("YOLO_AUTOINSTALL")},
+            "vision": {
+                "camera": self.camera.status(),
+                "capture_url": _safe_capture_url(self.camera.url or self.settings.camera_url),
+                "engine": self.engine.status(),
+                "runner": self.runner.status(),
+            },
+            "gestures": {**self.gestures.status(), "webcam": webcam},
         }
 
-    def action(self, name: str) -> tuple[int, dict[str, Any]]:
-        c = self.controller
-        if name == "search/start":
-            if not ENGINE.prompt_set:
-                return HTTPStatus.CONFLICT, {"error": "Set a reference photo and box first."}
-            ok = c.start()
-        elif name == "search/pause":
-            ok = c.pause()
-        elif name == "search/resume":
-            ok = c.resume()
-        elif name == "search/stop":
-            c.stop()
-            ok = True
-        elif name == "candidate/confirm":
-            ok = c.confirm()
-        elif name == "candidate/reject":
-            ok = c.reject()
-        elif name == "estop":
-            c.emergency_stop()
-            ok = True
-        else:
-            return HTTPStatus.NOT_FOUND, {"error": "Not found"}
-        if not ok:
-            return HTTPStatus.CONFLICT, {"error": f"'{name}' is not valid in state '{c.state}'."}
-        return HTTPStatus.OK, {"ok": True, "state": c.state}
+
+_PLACEHOLDER: list[bytes] = []
 
 
-ENGINE = PrototypeYoloeEngine()
+def placeholder_jpeg() -> bytes:
+    """A small dark 'waiting for camera' JPEG sent before the first real frame."""
+    if not _PLACEHOLDER:
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (320, 240), (5, 8, 12)).save(buf, "JPEG", quality=60)
+        _PLACEHOLDER.append(buf.getvalue())
+    return _PLACEHOLDER[0]
+
+
+def _safe_capture_url(url: str) -> str | None:
+    try:
+        return capture_url_for(url)
+    except ValueError:
+        return None
+
+
 RUNTIME: Runtime | None = None
-STREAM_BOUNDARY = "frame"
-STREAM_KEEPALIVE_SECONDS = 1.0
 
 
 class PrototypeHandler(BaseHTTPRequestHandler):
-    """HTTP handler serving the prototype UI and local endpoints (127.0.0.1 only)."""
+    """Serves the UI and local API on 127.0.0.1 only."""
 
     protocol_version = "HTTP/1.1"
 
@@ -421,13 +275,15 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return origin is None or origin in {f"http://{h}" for h in hosts}
 
-    def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+    def _send_bytes(self, status: int, content_type: str, body: bytes, extra: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
         if self.close_connection:
-            self.send_header("Connection", "close")  # tell the client not to reuse this socket
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -435,7 +291,7 @@ class PrototypeHandler(BaseHTTPRequestHandler):
         self._send_bytes(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
 
     def _consume_body(self) -> None:
-        """Read the whole request body up front so no error path leaves bytes on a kept-alive socket."""
+        """Read the body up front so no error path leaves bytes on a kept-alive socket."""
         self._body: bytes | None = b""
         try:
             length = int(self.headers.get("Content-Length") or "0")
@@ -443,90 +299,129 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             length = -1
         if length < 0 or length > MAX_JSON_BYTES:
             self._body = None
-            self.close_connection = True  # unread body: do not reuse this connection
+            self.close_connection = True
         elif length:
             self._body = self.rfile.read(length)
 
     def _read_json(self) -> dict[str, Any]:
+        if self._body is None:
+            raise ValueError("Invalid or oversized request body.")
         if not self._body:
-            raise ValueError("Invalid or oversized JSON request body.")
+            return {}
         parsed = json.loads(self._body.decode("utf-8"))
         if not isinstance(parsed, dict):
-            raise ValueError("Expected JSON object.")
+            raise ValueError("Expected a JSON object.")
         return parsed
 
-    def _stream_mjpeg(self, next_frame: Any) -> None:
+    # --- streaming -------------------------------------------------------------------------
+
+    def _stream_mjpeg(self, next_frame: Callable[[int], tuple[int, bytes] | None]) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={STREAM_BOUNDARY}")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
+
+        def write_part(jpeg: bytes) -> None:
+            self.wfile.write(
+                f"--{STREAM_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode()
+                + jpeg + b"\r\n",
+            )
+            self.wfile.flush()
+
         last = 0
-        last_write = time.monotonic()
+        shown = placeholder_jpeg()
+        stopping = self.runtime.stopping  # bound once: this long-lived stream must not re-read the global
         try:
-            while not self.runtime.stopping.is_set():
+            # Browsers mark an <img> broken when a multipart stream starts without a part, so a
+            # valid placeholder goes first; while idle the last image is repeated as a keep-alive
+            # (which also raises OSError once the browser has gone away).
+            write_part(shown)
+            last_write = time.monotonic()
+            while not stopping.is_set():
                 item = next_frame(last)
                 if item is None:
-                    time.sleep(0.03)
+                    time.sleep(0.02)
                     if time.monotonic() - last_write >= STREAM_KEEPALIVE_SECONDS:
-                        self.wfile.write(b"\r\n")  # raises OSError once the browser has gone away
+                        write_part(shown)
                         last_write = time.monotonic()
                     continue
-                last, jpeg = item
-                self.wfile.write(
-                    f"--{STREAM_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode(),
-                )
-                self.wfile.write(jpeg)
+                last, shown = item
+                write_part(shown)
                 last_write = time.monotonic()
-                self.wfile.write(b"\r\n")
         except OSError:
-            return  # the browser closed the stream
+            return
+
+    def _stream_events(self, after: int) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        rt = self.runtime  # bound once: this long-lived stream must not re-read the global
+        worker = rt.gestures
+        try:
+            status = worker.status()
+            hello = {"signal": status["signal"], "name": status["name"], "label": status["label"]}
+            self.wfile.write(f"retry: 1000\nevent: hello\ndata: {json.dumps(hello)}\n\n".encode())
+            self.wfile.flush()
+            while not rt.stopping.is_set():
+                events = worker.wait_events(after, SSE_KEEPALIVE_SECONDS)
+                if not events:
+                    self.wfile.write(b": keep-alive\n\n")
+                for event in events:
+                    after = max(after, event.id)
+                    self.wfile.write(f"id: {event.id}\nevent: signal\ndata: {json.dumps(event.as_dict())}\n\n".encode())
+                self.wfile.flush()
+        except OSError:
+            return
+
+    # --- routes ----------------------------------------------------------------------------
 
     def do_GET(self) -> None:
         if not self._origin_ok():
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host or origin."})
             return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        if path == "/":
+        rt = self.runtime
+        if path in ("/", "/index.html"):
             self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", (HERE / "index.html").read_bytes())
-        elif path == "/api/health":
-            self._send_json(HTTPStatus.OK, {**ENGINE.status(), "default_camera_base": self.runtime.settings.camera_url})
-        elif path == "/api/state":
-            self._send_json(HTTPStatus.OK, self.runtime.state())
-        elif path == "/api/robot.jpg":
-            frame = self.runtime.camera.latest()
-            if frame is None:
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": "No camera frame yet."})
-            else:
-                self._send_bytes(HTTPStatus.OK, "image/jpeg", frame.jpeg)
-        elif path == "/api/robot.mjpg":
+        elif path == "/api/status":
+            self._send_json(HTTPStatus.OK, rt.state())
+        elif path == "/stream/robot":
             def robot(last: int) -> tuple[int, bytes] | None:
-                frame = self.runtime.camera.latest()
+                frame = rt.camera.latest() if rt.active_tab == "vision" else None
                 return (frame.seq, frame.jpeg) if frame and frame.seq != last else None
 
             self._stream_mjpeg(robot)
-        elif path == "/api/webcam.mjpg":
+        elif path == "/stream/webcam":
             def webcam(last: int) -> tuple[int, bytes] | None:
-                preview = self.runtime.driver.preview() if self.runtime.driver else None
+                preview = rt.gestures.preview() if rt.active_tab == "gestures" else None
                 return preview if preview and preview[0] != last else None
 
             self._stream_mjpeg(webcam)
-        elif path == "/api/evidence.jpg":
-            evidence = self.runtime.controller.evidence()
-            if evidence is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "No evidence yet."})
-            else:
-                self._send_bytes(HTTPStatus.OK, "image/jpeg", evidence)
-        elif path == "/api/snapshot":
-            base_url = (urllib.parse.parse_qs(parsed.query).get("base_url") or [DEFAULT_CAMERA_BASE])[0]
+        elif path == "/api/vision/snapshot":
             try:
-                jpeg = _fetch_esp32_capture(base_url)
-            except (ValueError, RuntimeError, urllib.error.URLError, OSError) as exc:
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                jpeg, source = rt.snapshot()
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
-            self._send_bytes(HTTPStatus.OK, "image/jpeg", jpeg)
+            except (ValueError, RuntimeError, urllib.error.URLError, OSError) as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": f"No live ESP32-CAM frame: {exc}"})
+                return
+            self._send_bytes(HTTPStatus.OK, "image/jpeg", jpeg, {"X-Snapshot-Source": source})
+        elif path == "/api/gestures/events":
+            query = urllib.parse.parse_qs(parsed.query)
+            raw = self.headers.get("Last-Event-ID") or (query.get("after") or ["0"])[0]
+            try:
+                after = max(0, int(raw))
+            except ValueError:
+                after = 0
+            self._stream_events(after)
         else:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
@@ -537,91 +432,167 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host or origin."})
             return
         path = urllib.parse.urlsplit(self.path).path
-        if path == "/api/prompt/clear":
-            self.runtime.controller.stop()
-            ENGINE.clear_prompt()
-            self._send_json(HTTPStatus.OK, {"ok": True, **ENGINE.status()})
-        elif path == "/api/prompt":
-            try:
-                body = self._read_json()
-                result = ENGINE.set_prompt(
-                    image_data_url=str(body.get("image_base64") or ""),
-                    roi_xywh=list(body.get("roi") or []),
-                    model_name=str(body.get("model") or self.runtime.settings.model),
-                    label=str(body.get("label") or "target"),
-                )
-                self.runtime.controller.stop()  # the target changed: end the old search only on success
-                self.runtime.controller.label = ENGINE.prompt_label
-            except Exception as exc:  # noqa: BLE001 - report any validation/model error to the UI
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, result)
-        elif path == "/api/camera":
-            try:
-                body = self._read_json()
-                url = self.runtime.camera.configure(str(body.get("base_url") or ""))
-            except Exception as exc:  # noqa: BLE001
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, {"ok": True, "stream_url": url})
-        elif path == "/api/detect":
-            try:
-                body = self._read_json()
-                conf = float(body.get("conf", 0.25))
-                img_b64 = body.get("image_base64")
-                if isinstance(img_b64, str) and img_b64.strip():
-                    frame_bgr, w, h = _decode_base64_image(img_b64)
-                else:
-                    frame_bgr, w, h = _decode_image_bytes(
-                        _fetch_esp32_capture(str(body.get("base_url") or DEFAULT_CAMERA_BASE)),
-                    )
-                result = ENGINE.detect(frame_bgr=frame_bgr, width=w, height=h, conf=conf)
-            except RuntimeError as exc:
-                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
-                return
-            except Exception as exc:  # noqa: BLE001
-                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
-                return
-            self._send_json(HTTPStatus.OK, result)
-        elif path.startswith("/api/") and path[5:] in (
-            "search/start", "search/pause", "search/resume", "search/stop",
-            "candidate/confirm", "candidate/reject", "estop",
-        ):
-            status, payload = self.runtime.action(path[5:])
-            self._send_json(status, payload)
+        rt = self.runtime
+        try:
+            body = self._read_json()
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        try:
+            if path == "/api/tab":
+                result = rt.activate(str(body.get("tab") or ""))
+                self._send_json(HTTPStatus.OK, {**result, "status": rt.state()})
+            elif path == "/api/vision/camera":
+                url = rt.camera.configure(str(body.get("base_url") or ""))
+                self._send_json(HTTPStatus.OK, {"ok": True, "stream_url": url,
+                                                "capture_url": _safe_capture_url(url)})
+            elif path == "/api/vision/target":
+                rt.require_vision()
+                result = self._set_target(body)
+                self._send_json(HTTPStatus.OK, {"ok": True, **result})
+            elif path == "/api/vision/target/clear":
+                rt.runner.clear()
+                self._send_json(HTTPStatus.OK, {"ok": True})
+            elif path == "/api/vision/settings":
+                conf = rt.runner.set_conf(body.get("conf"))
+                self._send_json(HTTPStatus.OK, {"ok": True, "conf": conf})
+            elif path == "/api/gestures/events/clear":
+                last = rt.gestures.clear_events()
+                self._send_json(HTTPStatus.OK, {"ok": True, "last_event_id": last})
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+        except PermissionError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - report model/runtime errors to the UI
+            LOGGER.warning("POST %s failed: %s", path, exc)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
+
+    def _set_target(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Text body: ``classes: ["cup", ...]`` (or a comma-separated string), ``model``, optional ``conf``.
+
+        Visual body: ``image_base64``, ``boxes: [{"roi": [x, y, w, h], "label": "<class>"}, ...]``,
+        ``model``, optional ``conf``. A single ``roi`` + ``label`` is accepted as one box.
+        """
+        from vision_runner import (
+            build_prompt,
+            build_text_prompt,
+            clamp_conf,
+            decode_image,
+        )
+
+        rt = self.runtime
+        model = str(body.get("model") or rt.settings.model)
+        if model not in YOLOE_MODELS:
+            raise ValueError(f"Model must be one of {', '.join(YOLOE_MODELS)}.")
+        status = rt.assets.get(model)
+        if status is None or not status.ok:
+            raise ValueError(f"{model} is not available: {status.error if status else 'unknown asset'}")
+        if body.get("mode") == "text" or "classes" in body:
+            if not rt.text_ready:
+                raise ValueError("Class names need the local text encoder (mobileclip2_b.ts) and "
+                                 "bpe_simple_vocab_16e6.txt.gz in .local-runtime/assets; see the README.")
+            spec = build_text_prompt(body.get("classes"), model)
         else:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            try:
+                ref_bgr, width, height = decode_image(decode_data_url(str(body.get("image_base64") or "")))
+            except OSError as exc:  # PIL.UnidentifiedImageError and friends
+                raise ValueError("The reference must be a readable JPEG or PNG image.") from exc
+            raw_boxes = body.get("boxes")
+            if raw_boxes is None and "roi" in body:
+                raw_boxes = [{"roi": body.get("roi"), "label": body.get("label") or "target"}]
+            if not isinstance(raw_boxes, list) or not all(isinstance(b, dict) for b in raw_boxes):
+                raise ValueError("boxes must be a list of {roi: [x, y, w, h], label: class name}.")
+            entries = [(b.get("roi"), b.get("label")) for b in raw_boxes]
+            spec = build_prompt(ref_bgr, width, height, entries, model)
+        conf = clamp_conf(body["conf"]) if "conf" in body else None
+        if conf is not None:
+            rt.runner.set_conf(conf)
+        try:
+            return rt.runner.set_prompt(spec)
+        except RuntimeError as exc:
+            if "Activate Tab 1" in str(exc):
+                raise PermissionError(str(exc)) from exc
+            raise
 
 
 class PrototypeServer(ThreadingHTTPServer):
-    # On Windows SO_REUSEADDR lets a second server bind a port that is already listening, so two
-    # prototypes would silently share it. Keep it off so a busy port fails loudly.
+    # On Windows SO_REUSEADDR lets a second server bind a listening port; keep it off so a busy
+    # port fails loudly.
     allow_reuse_address = False
     daemon_threads = True
 
 
 def parse_args(argv: list[str] | None = None) -> Settings:
-    parser = argparse.ArgumentParser(description="PROTOTYPE photo matching + gesture driving server.")
-    parser.add_argument("--camera-url", default=os.environ.get("LAF_PROTOTYPE_CAMERA_URL", DEFAULT_CAMERA_BASE),
-                        help="ESP32-CAM base URL (stream is read from :81/stream) or an explicit stream URL.")
-    parser.add_argument("--ble-address", default=os.environ.get("LAF_BLE_TERMINAL_ADDRESS"),
-                        help="HC-05 BLE address (default: find the device by name).")
-    parser.add_argument("--ble-name", default=os.environ.get("LAF_BLE_TERMINAL_NAME", "HC-05"))
-    parser.add_argument("--webcam-path", default=os.environ.get("LAF_WEBCAM_DEVICE_PATH"),
-                        help="DirectShow device path (default: the integrated camera).")
-    parser.add_argument("--sim-car", action="store_true", help="Simulate the car; no Bluetooth hardware.")
-    parser.add_argument("--no-webcam", action="store_true", help="Disable gesture input (matching only).")
-    parser.add_argument("--model", default=ALLOWED_MODELS[0], choices=ALLOWED_MODELS)
-    parser.add_argument("--match-conf", type=float, default=0.45, help="Score needed to raise a candidate.")
-    parser.add_argument("--consecutive", type=int, default=3, help="Consecutive frames needed for a candidate.")
+    parser = argparse.ArgumentParser(description=PROTOTYPE_LABEL)
+    parser.add_argument("--camera-url", default=os.environ.get("LAF_PROTOTYPE_CAMERA_URL", DEFAULT_CAMERA_URL),
+                        help="ESP32-CAM base URL (stream from :81/stream, frames from /capture) or a stream URL.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("LAF_PROTOTYPE_PORT") or DEFAULT_PORT))
+    parser.add_argument("--webcam-path", default=os.environ.get("LAF_WEBCAM_DEVICE_PATH"),
+                        help="Exact DirectShow device path (default: the single/integrated camera).")
+    parser.add_argument("--default-tab", choices=TABS, default="vision")
+    parser.add_argument("--assets-dir", type=Path, default=default_assets_dir())
+    parser.add_argument("--model", choices=YOLOE_MODELS, default=DEFAULT_MODEL)
     args = parser.parse_args(argv)
-    return Settings(
-        camera_url=args.camera_url, ble_address=args.ble_address, ble_name=args.ble_name,
-        webcam_path=args.webcam_path, sim_car=args.sim_car, use_webcam=not args.no_webcam,
-        model=args.model, match_conf=max(0.05, min(0.95, args.match_conf)),
-        consecutive=max(1, args.consecutive), port=args.port,
-    )
+    return Settings(camera_url=args.camera_url, port=args.port, webcam_path=args.webcam_path,
+                    default_tab=args.default_tab, assets_dir=args.assets_dir, model=args.model)
+
+
+def build_runtime(settings: Settings, assets: dict[str, AssetStatus]) -> Runtime:
+    """Wire the real hardware: ESP32-CAM stream, YOLOE engine, DirectShow webcam + landmarker."""
+    from gesture_signals import GestureSignalWorker
+    from local_assets import verify_asset
+    from vision_runner import VisionRunner, YoloeEngine
+
+    from backend.app import webcam
+
+    webcam.warmup_native_imports()  # finish the OpenCV bootstrap before worker threads start
+    camera = CameraStream(settings.camera_url)
+    engine = YoloeEngine(settings.assets_dir)
+    runner = VisionRunner(engine, camera)
+    selected: dict[str, Any] = {"path": settings.webcam_path, "devices": [], "error": None}
+
+    def open_camera() -> Any:
+        path = webcam.resolve_default_windows_camera(settings.webcam_path)
+        selected["path"] = path
+        if not path:
+            raise OSError("No unambiguous DirectShow webcam; pass -WebcamPath with the exact device path.")
+        return webcam.open_windows_camera(path)
+
+    def open_recognizer() -> Any:
+        verify_asset(settings.assets_dir, HAND_LANDMARKER)
+        return webcam.open_hand_landmarker(settings.assets_dir)
+
+    def webcam_info() -> dict[str, Any]:
+        return dict(selected)
+
+    try:
+        selected["devices"] = [{"index": i, "name": name, "path": path} for i, name, path in webcam.directshow_devices()]
+    except Exception as exc:  # noqa: BLE001 - reported in the UI
+        selected["error"] = str(exc)
+    gestures = GestureSignalWorker(open_camera, open_recognizer, webcam.encode_preview)
+    runtime = Runtime(settings, camera=camera, engine=engine, runner=runner, gestures=gestures,
+                      assets=assets, webcam_info=webcam_info)
+    install_default_classes(runtime)
+    return runtime
+
+
+def _default_classes() -> tuple[str, ...]:
+    from vision_runner import DEFAULT_CLASSES
+
+    return DEFAULT_CLASSES
+
+
+def install_default_classes(runtime: Runtime) -> bool:
+    """Detect the default class list as soon as Tab 1 runs (when the text assets are present)."""
+    from vision_runner import build_text_prompt
+
+    model_status = runtime.assets.get(runtime.settings.model)
+    if not runtime.text_ready or model_status is None or not model_status.ok:
+        return False
+    runtime.engine.set_default(build_text_prompt(list(_default_classes()), runtime.settings.model))
+    return True
 
 
 def _backend_running() -> bool:
@@ -632,33 +603,60 @@ def _backend_running() -> bool:
         return False
 
 
+def say(message: str) -> None:
+    """Console output for the operator (the prototype banner and lifecycle lines)."""
+    sys.stdout.write(message + "\n")
+    sys.stdout.flush()
+
+
 def main(argv: list[str] | None = None) -> None:
     global RUNTIME
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = parse_args(argv)
-    print(PROTOTYPE_LABEL)
+    say("=" * len(PROTOTYPE_LABEL))
+    say(PROTOTYPE_LABEL)
+    say("=" * len(PROTOTYPE_LABEL))
+    assets = check_assets(settings.assets_dir)
+    for status in assets.values():
+        say(f"  asset {status.name:<22} {'OK (size + SHA-256)' if status.ok else 'UNAVAILABLE: ' + str(status.error)}")
+    say(f"  YOLO_OFFLINE={os.environ['YOLO_OFFLINE']} YOLO_AUTOINSTALL={os.environ['YOLO_AUTOINSTALL']}")
+    if not assets[settings.model].ok:
+        say(f"WARNING: default model {settings.model} failed validation; Tab 1 detection is unavailable.")
+    if not all(assets[name].ok for name in TEXT_ASSETS):
+        say("NOTE: the text encoder files are missing or invalid; only teach-by-example (named boxes) works.")
+    if not assets[HAND_LANDMARKER].ok:
+        say("WARNING: hand_landmarker.task failed validation; Tab 2 gesture signals are unavailable.")
     if _backend_running():
-        print("WARNING: something is listening on 127.0.0.1:8000 (the real backend?). It may own the "
-              "webcam and HC-05; stop it first or this prototype will conflict.")
+        say("WARNING: something listens on 127.0.0.1:8000 (the real backend?). It may hold the webcam; stop it.")
     try:
         server = PrototypeServer((DEFAULT_HOST, settings.port), PrototypeHandler)
     except OSError as exc:
-        raise SystemExit(
-            f"Cannot listen on {DEFAULT_HOST}:{settings.port} ({exc}). Another server (for example an older "
-            f"prototype) is using that port; stop it or pass --port <free port>.",
-        ) from exc
-    RUNTIME = Runtime(settings)
-    print(f"Server: http://{DEFAULT_HOST}:{settings.port}/  (car: "
-          f"{'SIMULATED' if settings.sim_car else 'HC-05 BLE'}, gestures: {'on' if settings.use_webcam else 'off'})")
-    print(f"YOLOE device={ENGINE.device} models={ENGINE.available_models} camera={settings.camera_url}")
-    RUNTIME.start()
+        raise SystemExit(f"Cannot listen on {DEFAULT_HOST}:{settings.port} ({exc}). Stop the other server "
+                         "or pass --port <free port>.") from exc
+    RUNTIME = build_runtime(settings, assets)
+    RUNTIME.engine.preload_async()  # import torch + Ultralytics offline in the background
+
+    def request_shutdown(signum: int, _frame: object) -> None:
+        say(f"Signal {signum}: shutting down...")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, request_shutdown)
+
+    RUNTIME.activate(settings.default_tab)
+    say(f"Server: http://{DEFAULT_HOST}:{settings.port}/   (Ctrl+C to stop)")
+    say(f"Tab 1 camera: {settings.camera_url}   Tab 2 webcam: {settings.webcam_path or 'auto (integrated)'}")
+    say(f"Active tab: {settings.default_tab}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        print("Shutting down; sending STOP to the car...")
-        RUNTIME.close()
+        say("Shutting down: stopping the active camera and inference loop...")
+        RUNTIME.shutdown()
         server.server_close()
+        say("Stopped.")
 
 
 if __name__ == "__main__":
