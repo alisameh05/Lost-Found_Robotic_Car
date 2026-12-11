@@ -3,12 +3,13 @@
   Launcher for the two-tab offline hardware PROTOTYPE (unqualified Fixture).
 
 .DESCRIPTION
-  Tab 1: ESP32-CAM (OV2640) LAN stream + local YOLOE visual-prompt detection.
-  Tab 2: laptop DirectShow webcam + local MediaPipe hand gesture signals 1-4 / 0 STOP.
+  Tab 1: ESP32-CAM (OV2640) LAN stream + local YOLOE visual-prompt detection, plus wireless
+         HC-05 BLE car control (W/A/S/D/X) and HC-SR04 advisory ultrasonic distance telemetry.
+  Tab 2: laptop DirectShow webcam + local MediaPipe hand gesture signals 1-4 / 0 STOP (display-only).
 
   Checks the shared .local-runtime venv and the pinned local model files (exact size + SHA-256),
-  then starts the server on 127.0.0.1 and opens the browser once it listens. Nothing is downloaded,
-  nothing is simulated and nothing is sent over BLE or Serial. Ctrl+C stops the active camera.
+  then starts the server on 127.0.0.1 and opens the browser once it listens. Nothing is downloaded
+  and nothing is simulated. Ctrl+C stops the active camera and sends X to stop the car.
 
 .EXAMPLE
   .\prototypes\camera_object_detection\run.ps1 -CameraUrl http://192.168.1.152
@@ -27,6 +28,9 @@ param(
   [string]$WebcamPath,
   [ValidateSet("vision", "gestures")]
   [string]$DefaultTab = "vision",
+  [string]$BleAddress,
+  [string]$BleName = "HC-05",
+  [switch]$NoCar,      # disable wireless HC-05 BLE car control
   [switch]$NoBrowser,  # do not open the browser
   [switch]$Test,       # run the unit tests + ruff and exit
   [switch]$DryRun      # validate the runtime/assets and print the command; start nothing
@@ -108,7 +112,7 @@ if ($busy) {
   $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($busy.OwningProcess)" -ErrorAction SilentlyContinue
   Fail "Port $Port is already in use by pid $($busy.OwningProcess) ($($owner.Name)). Stop it or pass -Port."
 }
-if (Get-Listener 8000) { Warn "Something listens on port 8000 (the real backend?). It may hold the webcam; stop it first." }
+if (Get-Listener 8000) { Warn "Something listens on port 8000 (the real backend?). It may hold the webcam or HC-05; stop it first." }
 
 # --- is the ESP32-CAM reachable? (warn only; Tab 1 keeps retrying) ---
 try {
@@ -125,11 +129,15 @@ try {
 }
 
 # --- build the command ---
-$serverArgs = @($server, "--camera-url", $CameraUrl, "--port", "$Port", "--default-tab", $DefaultTab, "--assets-dir", $assets)
+$serverArgs = @($server, "--camera-url", $CameraUrl, "--port", "$Port", "--default-tab", $DefaultTab, "--assets-dir", $assets, "--ble-name", $BleName)
 if ($WebcamPath) { $serverArgs += @("--webcam-path", $WebcamPath) }
+if ($BleAddress) { $serverArgs += @("--ble-address", $BleAddress) }
+if ($NoCar) { $serverArgs += "--no-car" }
 
+$carMode = if ($NoCar) { "disabled (-NoCar)" } else { "HC-05 BLE auto-connect ($(if ($BleAddress) { $BleAddress } else { $BleName }))" }
 Write-Host ""
-Info "Tab 1: ESP32-CAM $CameraUrl + local YOLOE | Tab 2: webcam $(if ($WebcamPath) { $WebcamPath } else { 'auto (integrated)' }) + local gestures"
+Info "Tab 1: ESP32-CAM $CameraUrl + local YOLOE | Car: $carMode"
+Info "Tab 2: webcam $(if ($WebcamPath) { $WebcamPath } else { 'auto (integrated)' }) + local gestures (display-only)"
 Info "Default tab: $DefaultTab | Page: http://127.0.0.1:$Port   (Ctrl+C to stop)"
 Write-Host ""
 

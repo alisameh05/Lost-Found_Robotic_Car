@@ -1,15 +1,16 @@
 # PROTOTYPE — unqualified Fixture: ESP32-CAM detection + webcam gesture signals
 
 > **PROTOTYPE — unqualified Fixture (no device or SM-2 qualification claimed).**
-> A standalone bench tool on real hardware. It is not the product backend or frontend, it sends
-> nothing over BLE or Serial, and it has no simulated camera, car or gesture mode.
+> A standalone bench tool on real hardware. It is not the product backend or frontend, and it has
+> no simulated camera, car or gesture mode. Tab 1 adds wireless HC-05 BLE car control (`W/A/S/D/X`)
+> and advisory HC-SR04 telemetry; Tab 2 remains display-only.
 
 A local two-tab server on `http://127.0.0.1:8765`. It runs **strictly offline** and loads only
 the repository-provisioned model files.
 
 | Tab | Hardware | What it does |
 | --- | --- | --- |
-| **1 · ESP32-CAM + YOLOE** | ESP32-CAM (OV2640) on the LAN: `:81/stream` MJPEG and `/capture` | **Detects objects with their class names as soon as the tab starts**: a default list of the 80 everyday COCO classes plus common lost items (keys, wallet, glasses, earbuds, headphones, wristwatch, charger, id card, …). Edit the comma-separated list and press **Detect these classes** for any names you like. Optional **teach by example**: grab a frame or upload a JPEG/PNG, name a class, drag a tight box around it (up to 20 boxes, 10 classes), then **Set Classes from boxes**. Choose `yoloe-26s-seg.pt` (default) or `yoloe-26n-seg.pt` and a confidence (default `0.25`). Live detections are drawn in a per-class colour with the class name and confidence, plus camera FPS, inference FPS, latency and device. A hint shows the best scores in the latest frame, also below the threshold (for example `keys 0.18 below 0.25`). |
+| **1 · ESP32-CAM + YOLOE** | ESP32-CAM (OV2640) on the LAN (`:81/stream` MJPEG and `/capture`) + Arduino Uno car via HC-05 BLE (`FFE0/FFE1`) & HC-SR04 ultrasonic | **Detects objects with their class names as soon as the tab starts**: a default list of the 80 everyday COCO classes plus common lost items (keys, wallet, glasses, earbuds, headphones, wristwatch, charger, id card, …). Edit the comma-separated list and press **Detect these classes** for any names you like. Optional **teach by example**: grab a frame or upload a JPEG/PNG, name a class, drag a tight box around it (up to 20 boxes, 10 classes), then **Set Classes from boxes**. Choose `yoloe-26s-seg.pt` (default) or `yoloe-26n-seg.pt` and a confidence (default `0.25`). Live detections are drawn in a per-class colour with the class name and confidence, plus camera FPS, inference FPS, latency and device. A hint shows the best scores in the latest frame, also below the threshold (for example `keys 0.18 below 0.25`). **Wireless Car (`W/A/S/D/X`) & Ultrasonic:** hold `W`/`A`/`S`/`D` (or press-and-hold the on-screen buttons) to drive wirelessly over HC-05 BLE GATT (`FFE0/FFE1`), release to stop (`X`), or hit `Space`/`X`/tab-switch/blur for immediate stop (`X`). Live `HC-SR04` distance (`D:<mm>mm` / `D:ERR(...)`) is shown as **advisory only — never stops motors**. Upload `prototypes/p/p.ino` manually to the Arduino Uno via Arduino IDE. |
 | **2 · Webcam gesture signals** | Laptop DirectShow webcam | Hand Landmarker (`hand_landmarker.task`) + `backend.app.gestures` emit stabilized signals: 1 finger → `1`, 2 → `2`, 3 → `3`, 4 → `4`; fist, 5 fingers, no hand, two hands, an unclear/border pose or a pose still stabilizing → `0` / STOP. Mirrored preview, signal cards and a live SSE event log. |
 
 Only the **active** tab's camera and inference loop run. `POST /api/tab` stops the other tab first:
@@ -33,12 +34,15 @@ Prerequisite: the shared runtime from `.\experiments\vision\setup.ps1`, which pr
 | `-Port` | Local port (default `8765`). |
 | `-WebcamPath` | Exact DirectShow device path. Default: the single camera, or the only "Integrated" one. |
 | `-DefaultTab` | `vision` (default) or `gestures`. |
+| `-BleAddress` | Optional HC-05 BLE MAC address (overrides `-BleName` / `LAF_BLE_TERMINAL_ADDRESS`). |
+| `-BleName` | Paired HC-05 BLE device name (default `HC-05`, env `LAF_BLE_TERMINAL_NAME`). |
+| `-NoCar` | Disable wireless HC-05 BLE car control. |
 | `-NoBrowser` | Do not open the browser. |
 | `-Test` | Run the hardware-free unit tests and `ruff check`, then exit. |
 | `-DryRun` | Validate the runtime and model files and print the server command, without starting it. |
 
-Stop with `Ctrl+C` or `SIGTERM`; the active camera and inference loop are stopped and released.
-Do not run this at the same time as the real backend (both would open the same webcam).
+Stop with `Ctrl+C` or `SIGTERM`; the active camera and inference loop are stopped and released, and `X` is sent to stop the car.
+Do not run this at the same time as the real backend (both would open the same webcam or HC-05 BLE link).
 
 ## Strictly local models
 
@@ -91,10 +95,16 @@ Without them Tab 1 still works, but only by example (named boxes).
 | `GET` | `/stream/webcam` | Mirrored webcam preview (Tab 2 only) |
 | `GET` | `/api/gestures/events` | SSE stream of signal changes (`event: signal`) |
 | `POST` | `/api/gestures/events/clear` | Clear the event log |
+| `POST` | `/api/car/command` | `{"direction": "forward"\|"backward"\|"left"\|"right"\|"stop"}` (`W`/`S`/`A`/`D`/`X`; drive requires Tab 1 + active BLE) |
+| `POST` | `/api/car/stop` | Unconditional stop (`X`), compatible with `navigator.sendBeacon` |
+| `POST` | `/api/car/connect` | Trigger HC-05 BLE connect (`409` if `--no-car`) |
+| `POST` | `/api/car/disconnect` | Send `X` and disconnect HC-05 BLE |
 
 ## Files
 
 - `server.py`: HTTP server, exclusive tab lifecycle, console banner.
+- `car_link.py`: thread-safe HC-05 BLE GATT `FFE0/FFE1` car link (`W/S/A/D/X`) and advisory `HC-SR04` parser (`D:<mm>mm`, `D:ERR(...)`).
+- `../p/p.ino`: Arduino Uno L298N + HC-05 + HC-SR04 sketch (`W/S/A/D/X`, manual upload via Arduino IDE).
 - `camera_stream.py`: single-consumer ESP32-CAM MJPEG reader. It handles `Content-Length`,
   boundary-scanned and chunked parts, keeps only the newest frame and reconnects with bounded backoff.
 - `lan.py`: LAN-only URL validation; the host is pinned to the resolved private IP.
