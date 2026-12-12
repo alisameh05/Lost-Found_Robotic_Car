@@ -58,6 +58,7 @@ from local_assets import (  # noqa: E402
 enforce_offline_env()  # before anything can import ultralytics
 
 from camera_stream import CameraStream  # noqa: E402
+from car_link import CarLink, CarNotConnectedError  # noqa: E402
 from lan import capture_url_for  # noqa: E402
 
 LOGGER = logging.getLogger("prototype")
@@ -84,6 +85,9 @@ class Settings:
     default_tab: str
     assets_dir: Path
     model: str
+    ble_address: str | None = None
+    ble_name: str = "HC-05"
+    no_car: bool = False
 
 
 def fetch_capture(base_url: str, *, opener: Callable[..., Any] = urllib.request.urlopen) -> bytes:
@@ -118,11 +122,13 @@ class Runtime:
         runner: Any,
         gestures: Any,
         assets: dict[str, AssetStatus],
+        car: Any = None,
         capture: Callable[[str], bytes] = fetch_capture,
         webcam_info: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.settings = settings
         self.camera, self.engine, self.runner, self.gestures = camera, engine, runner, gestures
+        self.car = car if car is not None else CarLink(enabled=False)
         self.assets = assets
         self._capture = capture
         self._webcam_info = webcam_info
@@ -132,10 +138,14 @@ class Runtime:
         self.switching = False
         self.last_switch: dict[str, Any] | None = None
 
+    def start(self) -> None:
+        self.car.start()
+
     # --- tab lifecycle ---------------------------------------------------------------------
 
     def _stop_tab(self, tab: str | None) -> None:
         if tab == "vision":
+            self.car.stop("TabSwitched")
             self.runner.stop()  # also frees the YOLOE model / GPU memory
             self.camera.stop()  # closes the ESP32-CAM :81/stream connection
         elif tab == "gestures":
@@ -176,6 +186,7 @@ class Runtime:
             self.stopping.set()
             previous, self.active_tab = self.active_tab, None
             self._stop_tab(previous)
+        self.car.close()
 
     def require_vision(self) -> None:
         if self.active_tab != "vision":
@@ -226,6 +237,7 @@ class Runtime:
                 "runner": self.runner.status(),
             },
             "gestures": {**self.gestures.status(), "webcam": webcam},
+            "car": self.car.status(),
         }
 
 
@@ -459,8 +471,28 @@ class PrototypeHandler(BaseHTTPRequestHandler):
             elif path == "/api/gestures/events/clear":
                 last = rt.gestures.clear_events()
                 self._send_json(HTTPStatus.OK, {"ok": True, "last_event_id": last})
+            elif path == "/api/car/command":
+                direction = str(body.get("direction") or "").strip().lower()
+                if direction == "stop":
+                    reason = str(body.get("reason") or "OperatorStop")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "car": rt.car.stop(reason)})
+                elif direction in ("forward", "backward", "left", "right"):
+                    rt.require_vision()
+                    reason = str(body.get("reason") or "OperatorDrive")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "car": rt.car.drive(direction, reason=reason)})
+                else:
+                    raise ValueError("direction must be one of forward, backward, left, right, stop.")
+            elif path == "/api/car/stop":
+                reason = str(body.get("reason") or "OperatorStop")
+                self._send_json(HTTPStatus.OK, {"ok": True, "car": rt.car.stop(reason)})
+            elif path == "/api/car/connect":
+                self._send_json(HTTPStatus.OK, {"ok": True, "car": rt.car.connect()})
+            elif path == "/api/car/disconnect":
+                self._send_json(HTTPStatus.OK, {"ok": True, "car": rt.car.disconnect()})
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+        except CarNotConnectedError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
         except PermissionError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except ValueError as exc:
@@ -534,9 +566,16 @@ def parse_args(argv: list[str] | None = None) -> Settings:
     parser.add_argument("--default-tab", choices=TABS, default="vision")
     parser.add_argument("--assets-dir", type=Path, default=default_assets_dir())
     parser.add_argument("--model", choices=YOLOE_MODELS, default=DEFAULT_MODEL)
+    parser.add_argument("--ble-address", default=os.environ.get("LAF_BLE_TERMINAL_ADDRESS"),
+                        help="HC-05 BLE MAC address (default: resolve by --ble-name).")
+    parser.add_argument("--ble-name", default=os.environ.get("LAF_BLE_TERMINAL_NAME") or "HC-05",
+                        help="Paired HC-05 BLE device name (default: HC-05).")
+    parser.add_argument("--no-car", action="store_true",
+                        help="Disable wireless HC-05 BLE car control.")
     args = parser.parse_args(argv)
     return Settings(camera_url=args.camera_url, port=args.port, webcam_path=args.webcam_path,
-                    default_tab=args.default_tab, assets_dir=args.assets_dir, model=args.model)
+                    default_tab=args.default_tab, assets_dir=args.assets_dir, model=args.model,
+                    ble_address=args.ble_address, ble_name=args.ble_name, no_car=args.no_car)
 
 
 def build_runtime(settings: Settings, assets: dict[str, AssetStatus]) -> Runtime:
@@ -572,8 +611,9 @@ def build_runtime(settings: Settings, assets: dict[str, AssetStatus]) -> Runtime
     except Exception as exc:  # noqa: BLE001 - reported in the UI
         selected["error"] = str(exc)
     gestures = GestureSignalWorker(open_camera, open_recognizer, webcam.encode_preview)
+    car = CarLink(enabled=not settings.no_car, ble_address=settings.ble_address, ble_name=settings.ble_name)
     runtime = Runtime(settings, camera=camera, engine=engine, runner=runner, gestures=gestures,
-                      assets=assets, webcam_info=webcam_info)
+                      assets=assets, car=car, webcam_info=webcam_info)
     install_default_classes(runtime)
     return runtime
 
@@ -627,13 +667,14 @@ def main(argv: list[str] | None = None) -> None:
     if not assets[HAND_LANDMARKER].ok:
         say("WARNING: hand_landmarker.task failed validation; Tab 2 gesture signals are unavailable.")
     if _backend_running():
-        say("WARNING: something listens on 127.0.0.1:8000 (the real backend?). It may hold the webcam; stop it.")
+        say("WARNING: something listens on 127.0.0.1:8000 (the real backend?). It may hold the webcam or HC-05; stop it.")
     try:
         server = PrototypeServer((DEFAULT_HOST, settings.port), PrototypeHandler)
     except OSError as exc:
         raise SystemExit(f"Cannot listen on {DEFAULT_HOST}:{settings.port} ({exc}). Stop the other server "
                          "or pass --port <free port>.") from exc
     RUNTIME = build_runtime(settings, assets)
+    RUNTIME.start()
     RUNTIME.engine.preload_async()  # import torch + Ultralytics offline in the background
 
     def request_shutdown(signum: int, _frame: object) -> None:
@@ -647,6 +688,8 @@ def main(argv: list[str] | None = None) -> None:
     RUNTIME.activate(settings.default_tab)
     say(f"Server: http://{DEFAULT_HOST}:{settings.port}/   (Ctrl+C to stop)")
     say(f"Tab 1 camera: {settings.camera_url}   Tab 2 webcam: {settings.webcam_path or 'auto (integrated)'}")
+    car_mode = "disabled (--no-car)" if settings.no_car else f"auto-connect {settings.ble_address or settings.ble_name}"
+    say(f"Tab 1 car BLE: {car_mode}")
     say(f"Active tab: {settings.default_tab}")
     try:
         server.serve_forever()

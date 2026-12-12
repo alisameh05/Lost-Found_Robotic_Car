@@ -73,6 +73,32 @@
       border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; }
     .log div { padding: 1px 0; white-space: nowrap; }
     .log .s0 { color: var(--err); } .log .sN { color: var(--ok); }
+    .car-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .car-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+    @media (max-width: 700px) { .car-grid { grid-template-columns: 1fr; } }
+    .prox-box { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; transition: border-color .12s, background .12s; }
+    .prox-box.close { border-color: var(--err); background: rgba(239,68,68,.14); box-shadow: 0 0 14px rgba(239,68,68,.25); }
+    .prox-box.stale { border-color: var(--warn); }
+    .prox-val { font-size: 24px; font-weight: 700; margin: 4px 0; }
+    .prox-tag { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+      padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .prox-tag.close { color: var(--err); border-color: rgba(239,68,68,.55); }
+    .prox-tag.warn { color: var(--warn); border-color: rgba(245,158,11,.55); }
+    .pad-wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+    .pad-row { display: flex; gap: 8px; justify-content: center; }
+    .keycap { width: 72px; height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      border: 2px solid var(--border); border-radius: 10px; background: var(--panel-2); color: var(--text);
+      font-weight: 700; user-select: none; touch-action: none; transition: all .08s; }
+    .keycap b { font-size: 18px; line-height: 1.1; }
+    .keycap span { font-size: 11px; font-weight: 500; color: var(--muted); }
+    .keycap.active { border-color: var(--ok); background: rgba(34,197,94,.22); box-shadow: 0 0 14px rgba(34,197,94,.35); }
+    .keycap.stop-btn { width: 232px; height: 44px; flex-direction: row; gap: 8px;
+      border-color: rgba(239,68,68,.55); background: rgba(239,68,68,.14); color: #fecaca; }
+    .keycap.stop-btn.active { border-color: var(--err); background: rgba(239,68,68,.38); box-shadow: 0 0 16px rgba(239,68,68,.45); }
+    .tx-log { font-family: Consolas, monospace; font-size: 12px; max-height: 120px; overflow: auto; background: #070b11;
+      border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; margin-top: 10px; }
+    .tx-log div { padding: 1px 0; white-space: nowrap; }
+    .tx-log .tx-stop { color: var(--err); } .tx-log .tx-drive { color: var(--ok); }
   </style>
 </head>
 <body>
@@ -85,6 +111,7 @@
     </div>
     <div class="pills">
       <span class="pill" id="pillTab">tab: …</span>
+      <span class="pill" id="pillCar">car: …</span>
       <span class="pill" id="pillOffline">offline: …</span>
       <span class="pill" id="pillAssets">assets: …</span>
     </div>
@@ -117,6 +144,45 @@
           <div class="hint" id="scoreHint" style="display:none;"></div>
           <div class="muted" id="visionMsg"></div>
           <div class="dets" id="detList"></div>
+        </section>
+        <section class="card" id="carCard">
+          <h2>Wireless Car (HC-05 BLE) &amp; Ultrasonic (HC-SR04)</h2>
+          <div class="car-bar">
+            <div class="kv" style="flex:1; min-width: 220px;">
+              <span>Link</span><span id="carState">–</span>
+              <span>Device</span><span id="carDevice">–</span>
+              <span>Error</span><span id="carError">–</span>
+            </div>
+            <div class="row" style="margin:0;">
+              <button id="carConnectBtn" class="primary" type="button">Connect</button>
+              <button id="carDisconnectBtn" type="button">Disconnect</button>
+            </div>
+          </div>
+          <div class="car-grid">
+            <div class="prox-box" id="proxBox">
+              <div class="row" style="justify-content:space-between; margin:0 0 4px;">
+                <span class="muted">HC-SR04 Ultrasonic</span>
+                <span class="prox-tag" id="proxBadge">Advisory only — never stops motors</span>
+              </div>
+              <div class="prox-val" id="proxDist">–</div>
+              <div class="muted" id="proxMeta">Waiting for D:&lt;mm&gt;mm telemetry…</div>
+            </div>
+            <div class="pad-wrap" id="carPad">
+              <div class="pad-row">
+                <button class="keycap" type="button" data-dir="forward" data-key="w"><b>W</b><span>forward</span></button>
+              </div>
+              <div class="pad-row">
+                <button class="keycap" type="button" data-dir="left" data-key="a"><b>A</b><span>left</span></button>
+                <button class="keycap" type="button" data-dir="backward" data-key="s"><b>S</b><span>backward</span></button>
+                <button class="keycap" type="button" data-dir="right" data-key="d"><b>D</b><span>right</span></button>
+              </div>
+              <div class="pad-row">
+                <button class="keycap stop-btn" id="carStopBtn" type="button"><b>EMERGENCY STOP</b><span>Space / X</span></button>
+              </div>
+              <div class="muted" id="carMsg">Hold W/A/S/D to move; release to send X.</div>
+            </div>
+          </div>
+          <div class="tx-log" id="carTxLog"><div class="muted">No car TX bytes yet.</div></div>
         </section>
       </div>
       <div>
@@ -260,6 +326,7 @@
     }
     async function switchTab(tab) {
       if (ui.switching || ui.tab === tab) return;
+      if (ui.tab === "vision" && tab !== "vision") emergencyStopCar("TabSwitched", false);
       ui.switching = true;
       for (const b of document.querySelectorAll(".tab")) b.disabled = true;
       pill($("pillTab"), "switching… (releasing the other camera)", "warn");
@@ -291,6 +358,7 @@
       pill($("pillAssets"), bad.length ? `assets: ${bad.length} failed` : "assets: SHA-256 verified", bad.length ? "err" : "ok");
       if (!ui.modelsLoaded) loadModels(s);
       if (s.active_tab === "vision") renderVision(s); else drawOverlay(null);
+      renderCar(s.car);
       renderGestures(s.gestures);
     }
 
@@ -539,6 +607,199 @@
       } catch (e) { $("namesMsg").textContent = e.message; }
       $("detectNamesBtn").disabled = false; poll();
     };
+
+    // ---- Tab 1 wireless car (HC-05 BLE WASD + HC-SR04 advisory telemetry) ---------------
+    const KEY_TO_DIR = { w: "forward", a: "left", s: "backward", d: "right" };
+    const DIR_LABELS = { forward: "W forward", backward: "S backward", left: "A left", right: "D right" };
+    const carHold = [];
+    let carQueue = Promise.resolve();
+    let carActiveDir = null;
+    let stopFlashUntil = 0;
+
+    function enqueueCar(fn) {
+      carQueue = carQueue.then(fn, fn);
+    }
+
+    function updatePadHighlight(serverOutput) {
+      const shownDir = carHold.length ? carHold[carHold.length - 1].dir : serverOutput;
+      for (const btn of document.querySelectorAll("#carPad .keycap[data-dir]")) {
+        btn.classList.toggle("active", btn.dataset.dir === shownDir);
+      }
+      $("carStopBtn").classList.toggle("active", Date.now() < stopFlashUntil);
+    }
+
+    function syncCarHold(reason) {
+      const nextDir = carHold.length ? carHold[carHold.length - 1].dir : null;
+      updatePadHighlight(ui.status && ui.status.car ? ui.status.car.output : null);
+      if (nextDir === carActiveDir) return;
+      carActiveDir = nextDir;
+      if (nextDir) {
+        enqueueCar(async () => {
+          try {
+            const r = await post("/api/car/command", { direction: nextDir, reason });
+            $("carMsg").textContent = "";
+            if (r.car) renderCar(r.car);
+          } catch (e) { $("carMsg").textContent = e.message; }
+        });
+      } else {
+        enqueueCar(async () => {
+          try {
+            const r = await post("/api/car/stop", { reason });
+            $("carMsg").textContent = "";
+            if (r.car) renderCar(r.car);
+          } catch (e) { $("carMsg").textContent = e.message; }
+        });
+      }
+    }
+
+    function pushCarHold(id, dir, reason) {
+      if (ui.tab !== "vision") return;
+      const idx = carHold.findIndex((item) => item.id === id);
+      if (idx >= 0) carHold.splice(idx, 1);
+      carHold.push({ id, dir });
+      syncCarHold(reason);
+    }
+
+    function releaseCarHold(id, reason) {
+      const idx = carHold.findIndex((item) => item.id === id);
+      if (idx < 0) return;
+      carHold.splice(idx, 1);
+      syncCarHold(reason);
+    }
+
+    function emergencyStopCar(reason, useBeacon) {
+      carHold.length = 0;
+      carActiveDir = null;
+      stopFlashUntil = Date.now() + 250;
+      updatePadHighlight(null);
+      setTimeout(() => updatePadHighlight(ui.status && ui.status.car ? ui.status.car.output : null), 260);
+      if (useBeacon && navigator.sendBeacon) {
+        navigator.sendBeacon("/api/car/stop", "{}");
+        return;
+      }
+      enqueueCar(async () => {
+        try {
+          const r = await post("/api/car/stop", { reason });
+          $("carMsg").textContent = "";
+          if (r.car) renderCar(r.car);
+        } catch (e) { $("carMsg").textContent = e.message; }
+      });
+    }
+
+    function isEditableTarget(el) {
+      return !!(el && (el.isContentEditable || (el.closest && el.closest("input, textarea, select, [contenteditable]"))));
+    }
+
+    function renderCar(c) {
+      if (!c) return;
+      const pillEl = $("pillCar");
+      if (!c.enabled) pill(pillEl, "car: off", "");
+      else if (c.connected) pill(pillEl, "car: connected · " + (c.output ? DIR_LABELS[c.output] : "idle"), "ok");
+      else if (c.state === "connecting") pill(pillEl, "car: connecting…", "warn");
+      else pill(pillEl, "car: disconnected", "err");
+
+      $("carState").textContent = c.state + (c.output ? " (" + DIR_LABELS[c.output] + ")" : "");
+      $("carDevice").textContent = (c.device_name || "HC-05") + (c.device_address ? " · " + c.device_address : "");
+      $("carError").textContent = c.last_error || "–";
+      $("carConnectBtn").disabled = !c.enabled || c.connected;
+      $("carDisconnectBtn").disabled = !c.enabled || c.state === "disconnected";
+
+      const p = c.proximity || {};
+      const box = $("proxBox");
+      const isClose = p.distance_mm !== null && p.distance_mm !== undefined && p.distance_mm < 200;
+      box.classList.toggle("close", !!isClose);
+      box.classList.toggle("stale", !!p.stale && !isClose);
+      const badge = $("proxBadge");
+      if (isClose) {
+        badge.textContent = "CLOSE (< 20 cm) · Advisory only — never stops motors";
+        badge.className = "prox-tag close";
+      } else if (p.stale) {
+        badge.textContent = "STALE · Advisory only — never stops motors";
+        badge.className = "prox-tag warn";
+      } else {
+        badge.textContent = "Advisory only — never stops motors";
+        badge.className = "prox-tag";
+      }
+
+      if (p.error) {
+        $("proxDist").textContent = "D:ERR(" + p.error + ")";
+      } else if (p.distance_mm !== null && p.distance_mm !== undefined) {
+        $("proxDist").textContent = `${Number(p.distance_cm).toFixed(1)} cm (${p.distance_mm} mm)`;
+      } else {
+        $("proxDist").textContent = "–";
+      }
+      const ageTxt = p.age_s !== null && p.age_s !== undefined ? `age ${Number(p.age_s).toFixed(1)} s` : "no reading yet";
+      $("proxMeta").textContent = `${ageTxt}${p.stale ? " · stale" : ""} · ${p.samples || 0} samples`;
+
+      updatePadHighlight(c.output);
+
+      const logEl = $("carTxLog");
+      const entries = c.log || [];
+      if (!entries.length) {
+        logEl.innerHTML = '<div class="muted">No car TX bytes yet.</div>';
+      } else {
+        logEl.innerHTML = entries.map((e) => {
+          const cls = e.byte === "X" ? "tx-stop" : "tx-drive";
+          return `<div class="${cls}">${escapeText(e.t)}  TX '${escapeText(e.byte)}'  ${escapeText(e.direction)}  — ${escapeText(e.reason)}</div>`;
+        }).join("");
+      }
+    }
+
+    $("carConnectBtn").onclick = async () => {
+      try { const r = await post("/api/car/connect", {}); $("carMsg").textContent = ""; if (r.car) renderCar(r.car); }
+      catch (e) { $("carMsg").textContent = e.message; }
+    };
+    $("carDisconnectBtn").onclick = async () => {
+      carHold.length = 0; carActiveDir = null;
+      try { const r = await post("/api/car/disconnect", {}); $("carMsg").textContent = ""; if (r.car) renderCar(r.car); }
+      catch (e) { $("carMsg").textContent = e.message; }
+    };
+    $("carStopBtn").addEventListener("pointerdown", (e) => { e.preventDefault(); emergencyStopCar("ButtonStop", false); });
+    $("carStopBtn").onclick = () => emergencyStopCar("ButtonStop", false);
+    for (const btn of document.querySelectorAll("#carPad .keycap[data-dir]")) {
+      const dir = btn.dataset.dir;
+      const id = "ptr:" + dir;
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        pushCarHold(id, dir, "PointerDown");
+      });
+      for (const ev of ["pointerup", "pointercancel", "pointerleave", "lostpointercapture"]) {
+        btn.addEventListener(ev, () => releaseCarHold(id, "PointerRelease"));
+      }
+    }
+    window.addEventListener("keydown", (e) => {
+      if (ui.tab !== "vision" || e.ctrlKey || e.altKey || e.metaKey || isEditableTarget(e.target)) return;
+      if (e.code === "Space" || e.key === " ") {
+        e.preventDefault();
+        if (!e.repeat) emergencyStopCar("SpaceStop", false);
+        return;
+      }
+      const k = (e.key || "").toLowerCase();
+      if (k === "x") {
+        if (!e.repeat) emergencyStopCar("KeyXStop", false);
+        return;
+      }
+      if (KEY_TO_DIR[k]) {
+        if (e.repeat) return;
+        pushCarHold("key:" + k, KEY_TO_DIR[k], "Key" + k.toUpperCase());
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      const k = (e.key || "").toLowerCase();
+      if (KEY_TO_DIR[k]) releaseCarHold("key:" + k, "KeyRelease" + k.toUpperCase());
+    });
+    window.addEventListener("blur", () => {
+      if (carHold.length || carActiveDir) emergencyStopCar("WindowBlur", false);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && (carHold.length || carActiveDir)) emergencyStopCar("VisibilityHidden", false);
+    });
+    window.addEventListener("pagehide", () => {
+      if (carHold.length || carActiveDir || (ui.status && ui.status.car && ui.status.car.connected)) {
+        emergencyStopCar("PageHide", true);
+      }
+    });
 
     // ---- boot -------------------------------------------------------------------------------
     renderBoxes(); connectEvents(); poll(); setInterval(poll, 200);

@@ -286,11 +286,21 @@ def test_status_reports_tab_assets_models_and_offline_flags(live):
     assert status["vision"]["capture_url"] == "http://192.168.1.152/capture"
 
 
-def test_index_page_shows_the_prototype_banner(live):
+def test_index_page_shows_the_prototype_banner_and_tab1_car_controls(live):
     port, _, _ = live
     response, data = call(port, "GET", "/")
     assert response.status == 200
-    assert "PROTOTYPE — unqualified Fixture" in data.decode("utf-8")
+    html = data.decode("utf-8")
+    assert "PROTOTYPE — unqualified Fixture" in html
+    for marker in (
+        'id="pillCar"',
+        'id="carCard"',
+        "Advisory only — never stops motors",
+        "/api/car/command",
+        "/api/car/stop",
+        "navigator.sendBeacon",
+    ):
+        assert marker in html
 
 
 def test_post_tab_switches_and_rejects_unknown_tabs(live):
@@ -481,11 +491,11 @@ def test_a_busy_port_fails_loudly():
         holder.close()
 
 
-def test_no_simulation_or_car_output_remains():
+def test_no_simulation_or_backend_command_link_remains():
     here = Path(server.__file__).resolve().parent
     assert not (here / "gesture_drive.py").exists() and not (here / "target_search.py").exists()
     source = "\n".join(p.read_text(encoding="utf-8") for p in here.glob("*.py"))
-    for forbidden in ("--sim-car", "SimulatedLink", "ble_terminal_link", "serial_link", "BleTerminalCommandLink"):
+    for forbidden in ("--sim-car", "SimulatedLink", "serial_link", "BleTerminalCommandLink"):
         assert forbidden not in source
 
 
@@ -523,3 +533,163 @@ def test_default_classes_are_installed_and_reported(live):
     assert {"person", "cup", "cell phone", "keys", "wallet"} <= set(spec.class_names)
     status = json.loads(call(port, "GET", "/api/status")[1])
     assert status["text_ready"] is True and status["default_classes"] == list(spec.class_names)
+
+
+# --- car BLE control & lifecycle -----------------------------------------------------------------
+
+
+class FakeCarTransport:
+    def __init__(self) -> None:
+        self.address = "11:22:33:44:55:66"
+        self.writes: list[bytes] = []
+        self.alive = True
+        self._wake = threading.Event()
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def poll(self) -> bool:
+        return self.alive
+
+    def wait(self, timeout: float) -> bool:
+        self._wake.wait(timeout)
+        self._wake.clear()
+        return self.alive
+
+    def read(self) -> bytes:
+        return b""
+
+    def write(self, data: bytes) -> None:
+        self.writes.append(data)
+
+
+@pytest.fixture
+def live_with_car():
+    from contextlib import contextmanager
+
+    from car_link import CarLink
+
+    transports: list[FakeCarTransport] = []
+
+    @contextmanager
+    def opener():
+        t = FakeCarTransport()
+        transports.append(t)
+        yield t
+
+    calls = []
+    settings = server.Settings(camera_url="http://192.168.1.152", port=0, webcam_path=None,
+                               default_tab="vision", assets_dir=Path("."), model="yoloe-26s-seg.pt")
+    assets = {name: AssetStatus(name, True, None) for name in ASSETS}
+    car = CarLink(enabled=True, open_transport=opener, ble_name="HC-05", reconnect_delay=0.02, max_reconnect_delay=0.04)
+    rt = server.Runtime(settings, camera=FakeCamera(calls), engine=FakeEngine(), runner=FakeRunner(calls),
+                        gestures=FakeGestures(calls), assets=assets, car=car)
+    rt.start()
+    deadline = time.monotonic() + 2.0
+    while not rt.car.status()["connected"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert rt.car.status()["connected"] is True
+
+    previous, server.RUNTIME = server.RUNTIME, rt
+    httpd = server.PrototypeServer(("127.0.0.1", 0), server.PrototypeHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield httpd.server_address[1], rt, transports
+    finally:
+        rt.shutdown()
+        httpd.shutdown()
+        httpd.server_close()
+        server.RUNTIME = previous
+
+
+def test_parse_args_accepts_car_options(monkeypatch):
+    monkeypatch.setenv("LAF_BLE_TERMINAL_ADDRESS", "AA:BB:CC:DD:EE:FF")
+    monkeypatch.setenv("LAF_BLE_TERMINAL_NAME", "MyCar")
+    s1 = server.parse_args([])
+    assert s1.ble_address == "AA:BB:CC:DD:EE:FF"
+    assert s1.ble_name == "MyCar"
+    assert s1.no_car is False
+
+    s2 = server.parse_args(["--ble-address", "00:11:22:33:44:55", "--ble-name", "HC05", "--no-car"])
+    assert s2.ble_address == "00:11:22:33:44:55"
+    assert s2.ble_name == "HC05"
+    assert s2.no_car is True
+
+
+def test_status_exposes_car_and_tab_switch_stops_car(live_with_car):
+    port, rt, transports = live_with_car
+    rt.activate("vision")
+    resp, data = call(port, "GET", "/api/status")
+    assert resp.status == 200
+    status = json.loads(data)
+    assert status["car"]["connected"] is True
+    assert status["car"]["device_name"] == "HC-05"
+
+    resp, _ = call(port, "POST", "/api/car/command", {"direction": "forward"})
+    assert resp.status == 200
+    assert transports[-1].writes[-1] == b"W"
+
+    # Switching from Tab 1 to Tab 2 must stop the car immediately.
+    resp, _ = call(port, "POST", "/api/tab", {"tab": "gestures"})
+    assert resp.status == 200
+    assert transports[-1].writes[-1] == b"X"
+    assert rt.car.status()["output"] is None
+
+
+def test_car_command_stop_connect_and_disconnect_routes(live_with_car):
+    port, rt, transports = live_with_car
+
+    # Off Tab 1: drive fails with 409, stop still succeeds with 200.
+    resp, _ = call(port, "POST", "/api/car/command", {"direction": "forward"})
+    assert resp.status == 409
+    resp, _ = call(port, "POST", "/api/car/command", {"direction": "stop"})
+    assert resp.status == 200
+
+    # On Tab 1: all four directions work and invalid direction returns 400.
+    rt.activate("vision")
+    for direction, expected in (("forward", b"W"), ("backward", b"S"), ("left", b"A"), ("right", b"D")):
+        resp, _ = call(port, "POST", "/api/car/command", {"direction": direction})
+        assert resp.status == 200
+        assert transports[-1].writes[-1] == expected
+    resp, _ = call(port, "POST", "/api/car/command", {"direction": "spin"})
+    assert resp.status == 400
+
+    # Unconditional /api/car/stop works (even with empty {} like sendBeacon).
+    resp, data = call(port, "POST", "/api/car/stop", {})
+    assert resp.status == 200
+    assert json.loads(data)["car"]["output"] is None
+    assert transports[-1].writes[-1] == b"X"
+
+    # Cross-origin blocked.
+    resp, _ = call(port, "POST", "/api/car/stop", {}, headers={"Origin": "http://evil.example"})
+    assert resp.status == 403
+
+    # Disconnect sends X and subsequent drive returns 503.
+    resp, data = call(port, "POST", "/api/car/disconnect", {})
+    assert resp.status == 200
+    assert json.loads(data)["car"]["state"] == "disconnected"
+    resp, _ = call(port, "POST", "/api/car/command", {"direction": "forward"})
+    assert resp.status == 503
+    resp, _ = call(port, "POST", "/api/car/stop", {"reason": "PageHide"})
+    assert resp.status == 200
+
+    # Reconnect works.
+    resp, _ = call(port, "POST", "/api/car/connect", {})
+    assert resp.status == 200
+    deadline = time.monotonic() + 2.0
+    while not rt.car.status()["connected"] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert rt.car.status()["connected"] is True
+
+
+def test_car_connect_returns_409_and_drive_returns_503_when_disabled(live):
+    port, rt, _ = live
+    rt.activate("vision")
+    resp, _ = call(port, "POST", "/api/car/connect", {})
+    assert resp.status == 409
+    resp, _ = call(port, "POST", "/api/car/command", {"direction": "forward"})
+    assert resp.status == 503
+    resp, _ = call(port, "POST", "/api/car/stop", {})
+    assert resp.status == 200
+
